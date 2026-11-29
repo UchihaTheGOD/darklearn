@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import math
+from array import array
 
+from .darkcore import fused_sgd_step
 from .tensor import Tensor
 
 
@@ -54,13 +56,24 @@ def _load_indexed(vecs: dict, state: dict, key: str, params) -> None:
 
 
 class SGD(Optimizer):
-    """Stochastic gradient descent, optionally with momentum and weight decay."""
+    """Stochastic gradient descent, optionally with momentum and weight decay.
+
+    ``fused=True`` steps through ``darklearn.darkcore.fused_sgd_step``
+    instead of the per-element Python loop: one in-place pass over
+    each param's raw ``array('f')`` (the C core when built, else the
+    pure-Python fused loop — same maths, same result to float32
+    rounding). The momentum state stays in ``self._vel`` as plain
+    lists, so ``state_dict`` / ``load_state_dict`` work unchanged;
+    the fused step just converts the lists to ``array('f')`` for the
+    call and back afterwards (C-level copies, no Python loop).
+    """
 
     def __init__(self, params, lr: float = 0.01, momentum: float = 0.0,
-                 weight_decay: float = 0.0):
+                 weight_decay: float = 0.0, fused: bool = False):
         super().__init__(params, lr)
         self.momentum = float(momentum)
         self.weight_decay = float(weight_decay)
+        self.fused = bool(fused)
         self._vel: dict[int, list[float]] = {}
 
     def state_dict(self) -> dict:
@@ -73,6 +86,9 @@ class SGD(Optimizer):
         _load_indexed(self._vel, state, "vel", self.params)
 
     def step(self) -> None:
+        if self.fused:
+            self._step_fused()
+            return
         for p in self.params:
             if p.grad is None:
                 continue
@@ -91,6 +107,25 @@ class SGD(Optimizer):
                 update = g
             for i in range(p.numel):
                 p._data[i] -= self.lr * update[i]
+
+    def _step_fused(self) -> None:
+        """One fused step over the params' raw arrays (see class docstring)."""
+        params, grads, state, stepped = [], [], [], []
+        for p in self.params:
+            if p.grad is None:
+                continue
+            stepped.append(p)
+            params.append(p._data)
+            grads.append(p.grad._data)
+            v = self._vel.get(id(p)) if self.momentum else None
+            state.append(array("f", v) if v is not None else None)
+        if not params:
+            return
+        state = fused_sgd_step(params, grads, self.lr, self.momentum,
+                               self.weight_decay, state)
+        for p, v in zip(stepped, state):
+            if v is not None:
+                self._vel[id(p)] = list(v)
 
 
 class Adam(Optimizer):

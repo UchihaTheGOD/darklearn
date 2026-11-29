@@ -109,6 +109,52 @@ def test_c_matmul_grads_match():
     _close(list(gb), [9.0, 12.0, 15.0, 4.0, 5.0, 6.0], tol=1e-6)
 
 
+def test_sgd_fused_matches_plain():
+    # SGD(fused=True) — C core when built, else the Python fused loop
+    # — takes the same steps as plain SGD: same maths, same result to
+    # float32 rounding, in every (momentum, weight decay) combination.
+    from darklearn import SGD
+    for momentum, wd in [(0.9, 0.01), (0.0, 0.01), (0.9, 0.0),
+                         (0.0, 0.0)]:
+        def fresh():
+            p = Tensor([1.0, -2.0, 0.5, 3.0, -0.5, 2.0],
+                       requires_grad=True)
+            p.grad = Tensor([0.3, -0.1, 0.2, -0.4, 0.1, -0.2])
+            return p
+        a, b = fresh(), fresh()
+        oa = SGD([a], lr=0.1, momentum=momentum, weight_decay=wd)
+        ob = SGD([b], lr=0.1, momentum=momentum, weight_decay=wd,
+                 fused=True)
+        for _ in range(5):
+            oa.step()
+            ob.step()
+        _close(a.tolist(), b.tolist(), tol=1e-6)
+
+
+def test_sgd_fused_state_dict():
+    # The fused path keeps its velocity in _vel (plain lists), so a
+    # state_dict round-trip resumes exactly where the run left off.
+    from darklearn import SGD
+    p = Tensor([1.0, -2.0], requires_grad=True)
+    p.grad = Tensor([0.3, -0.1])
+    opt = SGD([p], lr=0.1, momentum=0.9, weight_decay=0.01, fused=True)
+    opt.step()
+    opt.step()
+    saved = opt.state_dict()
+    q = Tensor(p.tolist(), requires_grad=True)
+    q.grad = Tensor([0.3, -0.1])
+    opt2 = SGD([q], lr=0.1, momentum=0.9, weight_decay=0.01, fused=True)
+    opt2.load_state_dict(saved)
+    opt.step()
+    opt2.step()
+    _close(p.tolist(), q.tolist(), tol=1e-6)
+    # A param with no grad is skipped, fused or not.
+    r = Tensor([1.0, 2.0], requires_grad=True)
+    opt3 = SGD([r], lr=0.1, momentum=0.9, fused=True)
+    opt3.step()
+    _close(r.tolist(), [1.0, 2.0])
+
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_") and callable(fn):
