@@ -1067,3 +1067,170 @@ tokenizer checkpoints)
    end (Trainer + `optim.SGD` on the MLP example) and report
    the epoch time vs the Python step.
 5. Write Day 14 entry in this file. Keep each slice to its own small commit.
+
+## Day 14 — 2026-11-29 — v0.1.0-day14 (Month 6 — profile-guided: churn audit, C matmul grads, fused SGD end to end)
+
+### Built
+- `examples/audit_tensor_churn.py`: counts `Tensor.__init__` calls
+  during one tiny-LM training epoch, labelled by construction site
+  (graph nodes per op, grad temporaries per backward closure,
+  `detach` copies per site, direct constructions). Same setup as
+  `profile_train_step.py` (story corpus, seq_len 8, d_model 16,
+  2 blocks, batch 8, 51 batches/epoch).
+- `Tensor._accum` in `darklearn/tensor.py` now takes ownership of
+  a fresh grad on the first call instead of copying it with
+  `detach()`. Safe because every caller passes a freshly built
+  Tensor no other node references (backward closures build a new
+  `Tensor(...)` per grad; `_reduce_grad` returns a fresh detach
+  copy for the same-shape case). The docstring records the
+  invariant — and why `_reduce_grad` must NOT get the same
+  treatment (see Honest notes).
+- C matmul grads for the tape (`darklearn/_darkcore.c` +
+  `darklearn/darkcore.py`): new `matmul_grads(g, a, b, m, k, n)`
+  kernel returning `(G @ B.T, A.T @ G)` in one call, double
+  accumulation stored as float32 (matches the Python rows kernel
+  to float32 rounding). `Tape.backward`'s MATMUL branch uses it
+  when the C core is built — no transpose buffers, no per-call
+  row-list building; the pure-Python path is unchanged as the
+  fallback. `matmul_grads_c` exported from `darklearn`.
+- `SGD(fused=True)` in `darklearn/optim.py`: `step()` goes through
+  `darklearn.darkcore.fused_sgd_step` (C when built, else the
+  pure-Python fused loop) over the params' raw `array('f')`.
+  Momentum state stays in `self._vel` as plain lists, so
+  `state_dict` / `load_state_dict` work unchanged — the fused
+  step just converts lists to `array('f')` and back (C-level
+  copies, no Python loop). Default stays `fused=False`.
+- `examples/train_mlp_fused_sgd.py`: same MLP (16 -> 64 -> 1) and
+  data trains once with plain SGD and once with the fused step
+  through the Trainer (same seeds), timed per epoch and compared.
+- `tests/test_day14.py`: 6 new tests. `__version__` bumped to
+  `0.1.0-day14`.
+
+### Measured results (2026-11-29, Python 3.12.3, gcc 13.3, local VM)
+- **Audit — one epoch, 195,708 `Tensor.__init__` calls**
+  (reproduces Day 13's count exactly), 78,267 `detach` calls,
+  45,126 graph nodes. Top sites:
+  `detach:_accum` 52,890 (27.0%), `bw:__matmul__` 18,492 (9.4%),
+  `detach:reduce_grad(__add__)` 16,782 (8.6%), `op:add` 13,215,
+  `op:matmul` 9,246, `bw:__mul__` 9,246, `direct:_reduce_grad`
+  8,844, `detach:reduce_grad(__mul__)` 7,638, `op:mul` 6,834,
+  `op:narrow` 6,432, `bw:narrow` 6,432, `direct:transpose` 6,030,
+  `bw:transpose` 6,030, `direct:_as_tensor` 4,926 (2.5%).
+- **After the `_accum` fix** (audit re-run): 142,818 `__init__`
+  calls (**-52,890, -27.0%**), `detach` calls 25,377 (-52,890),
+  graph nodes unchanged at 45,126. The `detach:_accum` site is
+  gone entirely.
+- **Epoch time, `_accum` fix (in-process A/B, alternating
+  new/old in one process):** new 42.02s / 41.34s (mean 41.68s),
+  old 43.09s / 43.48s (mean 43.29s) — **~1.6s/epoch, ~3.7%
+  faster**. The absolute epoch time on this shared VM drifted
+  between runs (Day 13: 32.58s; Day 14 re-runs: 32.25s before the
+  fix, 40.69–41.44s after) — the forward phase, which the fix
+  cannot touch, slowed by the same ~30%, so that drift is machine
+  load, not the change; the alternating A/B is the controlled
+  comparison. The fix removes 27% of the constructions but only
+  ~4% of the time: construction count was never the dominant cost.
+- **C matmul grads** (`bench_backward.py`, tape backward on
+  `((a*b + c).relu() @ W).sum()`): (32,32)@(32,32) 2.19–2.82 ms vs
+  4.83 ms Day 13 baseline (**1.7–2.2x**); (8,16)@(16,8) 0.30–0.46
+  ms vs 0.45 ms (**0.99–1.50x — within noise**, the C call overhead
+  eats the gain at that size). Fused-SGD step-only re-measured at
+  20.3–21.6x (Day 13: 17.8–19.3x).
+- **Fused SGD end to end** (`train_mlp_fused_sgd.py`, MLP
+  16 -> 64 -> 1, 3 epochs, 20 batches/epoch): plain loss
+  1.1367 -> 0.0761 in 1.28s (0.43s/epoch); fused loss
+  1.1367 -> 0.0761 in 1.25s (0.42s/epoch) — **1.02x** (second
+  run 1.04x), final-loss gap **0.0000**. As Day 13 warned: the
+  20x step speedup is real but narrow — the step is a tiny slice
+  of an epoch dominated by forward/backward.
+
+### Test results (2026-11-29, Python 3.12.3, local VM)
+- `python3 tests/test_day14.py` — **6/6 PASS**:
+  `test_accum_stores_grad_without_copy`,
+  `test_accum_no_aliasing`, `test_accum_gradcheck_fanout`,
+  `test_c_matmul_grads_match`, `test_sgd_fused_matches_plain`,
+  `test_sgd_fused_state_dict`
+- Full suite: **96/96 PASS** (Day 1: 7, Day 2: 7, Day 4: 7, Day 5: 4,
+  Day 6: 7, Day 7: 7, Day 8: 11, Day 9: 8, Day 10: 8, Day 11: 4,
+  Day 12: 9, Day 13: 3, Day 14: 6, DarkCore: 8)
+- `python3 examples/train_mlp.py` — **loss 0.3624 -> 0.0000** (unchanged)
+- `python3 examples/train_tiny_lm.py` — **train 10.1170 -> 0.8683,
+  val perplexity 1.00** (unchanged)
+- `python3 examples/train_mlp_fused_sgd.py` — **plain and fused
+  both 1.1367 -> 0.0761, gap 0.0000** (see above)
+- `python3 examples/bench_backward.py` — **tape backward 1.7–2.2x
+  at (32,32), ~1x at (8,16); C fused SGD 20–22x** (see above)
+- `python3 examples/bench_darkcore.py` — **rows ~5x, C 624–1005x**
+  vs naive (Day 13: rows ~4.9x, C ~713–788x — same ballpark)
+- `python3 examples/audit_tensor_churn.py` — **142,818 constructions
+  after the fix** (was 195,708)
+
+### Honest notes
+- The `_reduce_grad` same-shape detach copy (25,326 calls/epoch
+  across add/mul/sub/div) looks like the next 13% to remove, but
+  it must stay: returning the shared upstream grad directly would
+  alias one grad object into two parents' `.grad`, and a later
+  in-place accumulation into one would corrupt the other
+  (`c = a + b` then `d = a * 2`: `a.grad` would alias `c.grad`
+  and the second accumulation would rewrite `b.grad`). The
+  fan-out test in `test_day14.py` pins this down. `_accum`'s
+  ownership is safe only because its inputs are always fresh.
+- The absolute epoch time moved a lot between runs on this shared
+  VM (32s -> 41s) while the machine was otherwise idle from my
+  side; do not quote either number as "the" epoch time. The
+  controlled numbers are the A/B (~4% for the `_accum` fix) and
+  the fixed-graph benchmarks.
+- The C matmul-grad win is real at (32,32) but not at (8,16):
+  at tiny shapes the kernel call costs as much as the Python
+  loops it replaces. The tape's matmul records in the tiny LM are
+  mostly small, so do not present this as a training speedup
+  either — it is a backward-kernel win, measured on its own graph.
+- The fused-SGD epoch result (1.02–1.04x) is the honest end of
+  the Day 13 "narrow but real" note: the optimizer step was never
+  the bottleneck; backward's per-op closures and the matmul loops
+  are. That is where Month 6 should keep aiming.
+
+### Bugs fixed during Day 14
+1. Test bug: `test_buffer_pool_reuse` assumed the tape's matmul
+   backward uses the pool (Day 13 it did — the two matmul grads
+   reused a same-size buffer within one backward). The C matmul
+   path bypasses the pool entirely, so the assertion failed. Fixed
+   by running the graph twice on the same tape: the sum op's
+   scratch is released after the first backward and reused by the
+   second. The test now documents why.
+2. Test bug: `test_accum_gradcheck_fanout` called matmul on a 1-d
+   tensor (matmul needs 2-d; gradcheck only supports 1-d inputs).
+   Fixed by reshaping to (1, 3) inside the checked function.
+3. Test bug: my first fan-out expectation was wrong arithmetic
+   (dloss/da is 1 via `c` + 2 via `d` = 3, not 2) — the code was
+   right, the expectation was not. Fixed the expectation.
+4. Example bug (caught before running): the fused-SGD example's
+   docstring claimed "1-2 minutes" — it runs in ~3 seconds.
+   Fixed the docstring.
+
+### Push notes
+- Push (1/6) was interrupted twice by service restarts mid-call;
+  the head stayed at Day 13's `a1a7fa9d` both times, so nothing
+  had landed and the third attempt succeeded as `67143b38`.
+- Push (5/6) was interrupted once the same way; the head stayed
+  at `9f490a13` and the retry landed as `602f9545`.
+- Note for the parent: the two interrupted pushes match the Day 6
+  / Day 12 pattern (service restart, head unchanged, safe retry) —
+  no duplicate commits resulted.
+
+### Day 15 — next tasks (Month 6 — optimise, profile-guided)
+1. Scalar fast path in elementwise ops: `_as_tensor` wraps every
+   Python number into a throwaway Tensor (4,926 constructions per
+   epoch) — handle scalars natively in add/sub/mul/div + re-audit.
+2. `Tensor.transpose` audit: 6,030 forward + 6,030 backward
+   constructions per epoch — measure where the transposes come
+   from (SDPA scores, Linear weight `.T`) and whether caching or
+   a transpose-free layout removes them.
+3. Re-profile the tiny-LM epoch after 1–2 and report whether
+   backward's share of the epoch moved.
+4. Tape-based training path assessment: run the TinyGPT
+   forward/backward through CoreTensor/Tape and compare epoch time
+   vs the Tensor engine — the per-op closures are the top cProfile
+   sink and the tape has none, so measure whether the tape is
+   actually faster end to end before committing to it.
+5. Write Day 15 entry in this file. Keep each slice to its own small commit.
