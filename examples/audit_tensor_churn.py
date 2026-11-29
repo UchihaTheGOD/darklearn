@@ -1,0 +1,131 @@
+"""Audit Tensor-construction churn in one training epoch (Day 14, Month 6).
+
+Day 13's profile showed 195,708 ``Tensor.__init__`` calls and 78,267
+``Tensor.detach`` calls per tiny-LM epoch, with ``Tensor._bw`` the top
+cProfile sink. This script answers *where* those constructions come
+from, so the fix that follows removes real churn instead of guessing:
+
+- ``op:<name>`` — graph nodes built by ``Tensor._new`` per forward op
+  (add, mul, matmul, relu, ...): the nodes backward *needs*.
+- ``bw:<op>`` — fresh grad Tensors built inside a backward closure
+  (``Tensor(ga, ...)`` in ``__matmul__._bw``, ...).
+- ``detach:<site>`` — ``detach()`` copies: ``_accum`` (first grad
+  stored on a node), ``_reduce_grad`` (same-shape broadcast grad),
+  ``backward`` (the root grad), or user code.
+- ``direct:<site>`` — any other direct ``Tensor(...)`` construction.
+
+Counts are collected by wrapping ``Tensor.__init__`` / ``Tensor._new``
+with counters (frame inspection only labels the site; the counts are
+exact). Same setup as ``profile_train_step.py`` (story corpus,
+seq_len 8, d_model 16, 2 blocks, batch 8, 51 batches/epoch), one
+training epoch via ``Trainer._run_batches``.
+
+    python3 examples/audit_tensor_churn.py
+"""
+
+import sys
+import time
+from collections import Counter
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from darklearn import (
+    Adam, BPETokenizer, CosineAnnealingLR, CrossEntropyLoss, DataLoader,
+    Tensor, TextDataset, split_dataset,
+)
+from darklearn.trainer import Trainer
+from train_tiny_lm_long import TinyGPT, lm_batch
+
+HERE = Path(__file__).resolve().parent
+
+# Day 13 baseline (2026-11-28, same setup, cProfile counts):
+BASELINE_INIT = 195708
+BASELINE_DETACH = 78267
+
+
+def _op_of_bw_frame(frame):
+    """'Tensor.__matmul__' from a 'Tensor.__matmul__.<locals>._bw' frame."""
+    q = frame.f_code.co_qualname
+    return q.split(".<locals>")[0] if ".<locals>._bw" in q else q
+
+
+def main():
+    text = (HERE / "darklearn_story.txt").read_text()
+    tok = BPETokenizer()
+    tok.train(text, vocab_size=384)
+    ids = tok.encode(text)
+    ds = TextDataset.from_token_ids(ids, seq_len=8, stride=4)
+    train_ds, _ = split_dataset(ds, val_fraction=0.2, seed=0)
+    loader = DataLoader(train_ds, batch_size=8, shuffle=True, seed=0)
+    model = TinyGPT(tok)
+    opt = Adam(model.parameters(), lr=0.05)
+    sched = CosineAnnealingLR(opt, T_max=10, eta_min=0.005)
+    trainer = Trainer(model, CrossEntropyLoss(), opt, scheduler=sched,
+                      max_grad_norm=1.0, batch_fn=lm_batch)
+    print(f"train windows: {len(train_ds)}  batches/epoch: {len(loader)}")
+
+    counts: Counter = Counter()
+    op_counts: Counter = Counter()
+    orig_init = Tensor.__init__
+    orig_new = Tensor._new
+    orig_detach = Tensor.detach
+
+    def counted_init(self, *args, **kwargs):
+        counts["init_total"] += 1
+        f = sys._getframe(1)
+        q = f.f_code.co_qualname
+        if q == "Tensor._new":
+            op = f.f_locals.get("op", "?")
+            counts[f"op:{op}"] += 1
+        elif q == "Tensor.detach":
+            counts["detach_total"] += 1
+            caller = f.f_back
+            cq = caller.f_code.co_qualname if caller else "?"
+            if cq == "Tensor._reduce_grad":
+                # one frame up: the _bw closure that asked for the reduce
+                up = caller.f_back
+                counts[f"detach:reduce_grad({_op_of_bw_frame(up)})"] += 1
+            else:
+                counts[f"detach:{cq}"] += 1
+        elif ".<locals>._bw" in q:
+            counts[f"bw:{_op_of_bw_frame(f)}"] += 1
+        else:
+            counts[f"direct:{q}"] += 1
+        return orig_init(self, *args, **kwargs)
+
+    def counted_new(self, flat, shape, parents, op, backward_fn):
+        op_counts[op] += 1
+        return orig_new(self, flat, shape, parents, op, backward_fn)
+
+    Tensor.__init__ = counted_init
+    Tensor._new = counted_new
+
+    t0 = time.perf_counter()
+    trainer._run_batches(loader, training=True)
+    elapsed = time.perf_counter() - t0
+
+    Tensor.__init__ = orig_init
+    Tensor._new = orig_new
+
+    total = counts["init_total"]
+    print(f"\none epoch: {elapsed:.2f}s (counters on), "
+          f"{total} Tensor.__init__ calls "
+          f"(Day 13 baseline: {BASELINE_INIT})")
+    print(f"detach calls: {counts['detach_total']} "
+          f"(Day 13 baseline: {BASELINE_DETACH})")
+    print(f"graph nodes (_new): {sum(op_counts.values())}")
+    print(f"\n{'site':>42} {'count':>9} {'share':>7}")
+    for site, n in counts.most_common():
+        if site in ("init_total", "detach_total"):
+            continue
+        print(f"  {site:>40} {n:>9} {100.0 * n / total:6.1f}%")
+    print("\ngraph nodes by op (_new):")
+    for op, n in op_counts.most_common():
+        print(f"  {op:>20} {n:>9}")
+    print("\nOK — audit complete. No training code was changed.")
+
+
+if __name__ == "__main__":
+    main()
