@@ -71,6 +71,44 @@ def test_accum_gradcheck_fanout():
     assert gradcheck(func, x, tol=1e-2)
 
 
+def test_c_matmul_grads_match():
+    # The C matmul-grad kernel (one call for G @ B.T and A.T @ G)
+    # matches the Tensor engine's grads on square and ragged shapes,
+    # and the tape's C path leaves a non-requiring parent untouched.
+    from darklearn import darkcore as dc
+    from darklearn.darkcore import CoreTensor, Tape
+    if not dc.C_AVAILABLE:
+        print("SKIP test_c_matmul_grads_match (C core not built)")
+        return
+    for (m, k, n) in [(2, 2, 3), (8, 16, 8), (5, 3, 7)]:
+        a_data = Tensor.randn((m, k), seed=1).tolist()
+        b_data = Tensor.randn((k, n), seed=2).tolist()
+        a = Tensor(a_data, requires_grad=True)
+        b = Tensor(b_data, requires_grad=True)
+        ((a @ b).sum()).backward()
+        tape = Tape()
+        ac = tape.leaf(a_data)
+        bc = tape.leaf(b_data)
+        ((ac @ bc).sum()).backward()
+        _close(ac.grad, a.grad._data, tol=1e-4)
+        _close(bc.grad, b.grad._data, tol=1e-4)
+        # One-sided: a plain (non-tape) parent needs no grad.
+        tape2 = Tape()
+        plain_a = CoreTensor(a_data)
+        bc2 = tape2.leaf(b_data)
+        ((plain_a @ bc2).sum()).backward()
+        _close(bc2.grad, b.grad._data, tol=1e-4)
+        assert plain_a.grad is None
+    # Direct kernel check against the Python rows kernel's maths.
+    from array import array
+    g = array("f", [1, 2, 3, 4, 5, 6])
+    a_arr = array("f", [1, 0, 2, 1])
+    b_arr = array("f", [1, 2, 0, 1, 3, 1])
+    ga, gb = dc.matmul_grads_c(g, a_arr, b_arr, 2, 2, 3)
+    _close(list(ga), [5.0, 10.0, 14.0, 25.0], tol=1e-6)
+    _close(list(gb), [9.0, 12.0, 15.0, 4.0, 5.0, 6.0], tol=1e-6)
+
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_") and callable(fn):

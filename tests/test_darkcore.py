@@ -159,11 +159,21 @@ def test_buffer_pool_reuse():
     assert b2 is b1, "pool did not hand back the released buffer"
     assert b2[0] == 0.0, "acquired buffer was not zeroed"
     assert pool.stats()["reused"] >= 1
-    # tape backward actually reuses scratch (pool stats move)
+    # tape backward actually reuses scratch (pool stats move) — run
+    # the graph twice: the sum's scratch buffer is released after the
+    # first backward and reused by the second. (Day 14: the matmul
+    # grads come from one C call now, so matmul itself no longer
+    # touches the pool — the sum op is what exercises it here. The
+    # second backward also replays the first graph's records, which
+    # re-accumulates its grads; this test only checks the pool stats
+    # and that grads exist, not their values.)
     tape = Tape()
     a = tape.leaf([[1.0, 2.0], [3.0, 4.0]])
     w = tape.leaf([[0.5, -0.5], [1.0, 0.25]])
     (a @ w).sum().backward()
+    a2 = tape.leaf([[1.0, 2.0], [3.0, 4.0]])
+    w2 = tape.leaf([[0.5, -0.5], [1.0, 0.25]])
+    (a2 @ w2).sum().backward()
     assert tape.pool.stats()["reused"] >= 1, "backward did not reuse buffers"
     assert a.grad is not None and w.grad is not None
 

@@ -5,8 +5,12 @@ before/after numbers are comparable:
 
 - tape backward on ``((a * b + c).relu() @ W).sum()`` — the graph
   whose small grad temporaries (add/mul/relu/sum) were pooled in
-  Day 13. Baseline measured 2026-11-28 *before* the pooling change:
-  0.45 ms/step at (8,16)@(16,8), 4.83 ms/step at (32,32)@(32,32).
+  Day 13. Day 14: the matmul grads in that backward now come from
+  one C call (``matmul_grads``: G @ B.T and A.T @ G together) when
+  the C core is built, instead of two transposes + two
+  ``matmul_rows_into`` calls. Baseline measured 2026-11-28 *before*
+  the pooling change: 0.45 ms/step at (8,16)@(16,8), 4.83 ms/step
+  at (32,32)@(32,32).
 - ``fused_sgd_step`` over a small model's params (Python loop, and
   the C core once Day 13 wires it in).
 

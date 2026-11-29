@@ -269,6 +269,27 @@ def matmul_c(a, b, m: int, k: int, n: int, block: int = DEFAULT_BLOCK):
     return out
 
 
+def matmul_grads_c(g, a, b, m: int, k: int, n: int):
+    """Both matmul grads for ``C = A @ B`` via the C core.
+
+    ``g`` is the upstream grad (m, n), ``a`` is (m, k), ``b`` is
+    (k, n). Returns ``(grad_a, grad_b)`` as ``array('f')``:
+    ``grad_a = g @ b.T`` (m, k), ``grad_b = a.T @ g`` (k, n). One
+    Python->C crossing per backward record, accumulated in double
+    and stored as float32 — matches ``matmul_rows_into`` to float32
+    rounding. Raises if C is unavailable.
+    """
+    if not C_AVAILABLE:
+        raise RuntimeError("C core not built — run scripts/build_c.py, "
+                           "or use the pure-Python tape backward instead")
+    raw_ga, raw_gb = _C.matmul_grads(g, a, b, m, k, n)
+    ga = array("f")
+    ga.frombytes(raw_ga)
+    gb = array("f")
+    gb.frombytes(raw_gb)
+    return ga, gb
+
+
 def matmul(a, b, m: int, k: int, n: int, block: int = DEFAULT_BLOCK):
     """DarkCore's default matmul: C tiled kernel when built, else rows.
 
@@ -510,22 +531,35 @@ class Tape:
                 a, b = values[ins[0]], values[ins[1]]
                 m, k = a.shape
                 _, n = b.shape
-                if a.requires_grad:
-                    bt = pool.acquire_dirty(n * k)
-                    _transpose_into(b._data, k, n, bt)
-                    tmp = pool.acquire_dirty(m * k)
-                    matmul_rows_into(g, bt, m, n, k, tmp)
-                    self._accum(ins[0], tmp)
-                    pool.release(tmp)
-                    pool.release(bt)
-                if b.requires_grad:
-                    at = pool.acquire_dirty(k * m)
-                    _transpose_into(a._data, m, k, at)
-                    tmp = pool.acquire_dirty(k * n)
-                    matmul_rows_into(at, g, k, m, n, tmp)
-                    self._accum(ins[1], tmp)
-                    pool.release(tmp)
-                    pool.release(at)
+                if not (a.requires_grad or b.requires_grad):
+                    continue
+                if C_AVAILABLE:
+                    # One C call for both grads: no transpose buffers,
+                    # no per-call row-list building (the next allocation
+                    # hotspot after the Day 13 pooling). The C grads
+                    # match the Python path to float32 rounding.
+                    ga, gb = matmul_grads_c(g, a._data, b._data, m, k, n)
+                    if a.requires_grad:
+                        self._accum(ins[0], ga)
+                    if b.requires_grad:
+                        self._accum(ins[1], gb)
+                else:
+                    if a.requires_grad:
+                        bt = pool.acquire_dirty(n * k)
+                        _transpose_into(b._data, k, n, bt)
+                        tmp = pool.acquire_dirty(m * k)
+                        matmul_rows_into(g, bt, m, n, k, tmp)
+                        self._accum(ins[0], tmp)
+                        pool.release(tmp)
+                        pool.release(bt)
+                    if b.requires_grad:
+                        at = pool.acquire_dirty(k * m)
+                        _transpose_into(a._data, m, k, at)
+                        tmp = pool.acquire_dirty(k * n)
+                        matmul_rows_into(at, g, k, m, n, tmp)
+                        self._accum(ins[1], tmp)
+                        pool.release(tmp)
+                        pool.release(at)
             elif op == OP_RELU:
                 v = values[ins[0]]
                 if v.requires_grad:
@@ -869,7 +903,7 @@ __all__ = [
     "C_AVAILABLE", "c_available",
     "BufferPool", "Tape", "CoreTensor",
     "matmul_tiled", "matmul_tiled_into", "matmul_rows", "matmul_rows_into",
-    "matmul_c", "matmul",
+    "matmul_c", "matmul", "matmul_grads_c",
     "fused_linear_relu_raw", "fused_linear_relu_c", "fused_linear_relu",
     "fused_sgd_step", "fused_sgd_step_py", "fused_sgd_step_c",
 ]

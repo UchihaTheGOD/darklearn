@@ -1,7 +1,9 @@
 /* darklearn/_darkcore.c — DarkCore's optional C core.
  *
  * Same kernels as darkcore.py, in C: tiled matmul (float, row-major,
- * block 32, i-k-j order), fused linear+ReLU, and the fused SGD step.
+ * block 32, i-k-j order), fused linear+ReLU, the fused SGD step, and
+ * the two matmuls a tape backward needs for C = A @ B (G @ B.T and
+ * A.T @ G, in one call).
  * No external libraries, only the C stdlib and the CPython C API.
  *
  * Inputs/outputs cross the boundary as raw float32 bytes: the Python
@@ -111,6 +113,94 @@ darkcore_matmul(PyObject *self, PyObject *args)
     PyBuffer_Release(&a_buf);
     PyBuffer_Release(&b_buf);
     return out;
+}
+
+/* --- matmul grads ----------------------------------------------------- */
+/* matmul_grads(g, a, b, m, k, n) -> (grad_a_bytes, grad_b_bytes)
+ * The two matmuls a tape backward needs for C = A @ B, given the
+ * upstream grad G of shape (m, n):
+ *   grad_a = G @ B.T   (m, k): sum_j G[i,j] * B[k2,j]
+ *   grad_b = A.T @ G   (k, n): sum_i A[i,k2] * G[i,j]
+ * Both are computed in one call (one Python->C crossing per record)
+ * with double accumulation, stored as float32 — the same rounding as
+ * the Python rows kernel (sum(map(mul, ...)) accumulates in double
+ * and stores to float32). Zero-size dims return empty bytes.
+ */
+static PyObject *
+darkcore_matmul_grads(PyObject *self, PyObject *args)
+{
+    PyObject *g_obj, *a_obj, *b_obj;
+    Py_ssize_t m, k, n;
+    if (!PyArg_ParseTuple(args, "OOOnnn", &g_obj, &a_obj, &b_obj,
+                          &m, &k, &n))
+        return NULL;
+    if (m < 0 || k < 0 || n < 0) {
+        PyErr_SetString(PyExc_ValueError, "m, k, n must be >= 0");
+        return NULL;
+    }
+
+    Py_buffer g_buf, a_buf, b_buf;
+    if (get_float_buffer(g_obj, &g_buf, "g") < 0) return NULL;
+    if (get_float_buffer(a_obj, &a_buf, "a") < 0) {
+        PyBuffer_Release(&g_buf);
+        return NULL;
+    }
+    if (get_float_buffer(b_obj, &b_buf, "b") < 0) {
+        PyBuffer_Release(&g_buf);
+        PyBuffer_Release(&a_buf);
+        return NULL;
+    }
+    if (check_len(&g_buf, m * n, "g") < 0 ||
+        check_len(&a_buf, m * k, "a") < 0 ||
+        check_len(&b_buf, k * n, "b") < 0) {
+        PyBuffer_Release(&g_buf);
+        PyBuffer_Release(&a_buf);
+        PyBuffer_Release(&b_buf);
+        return NULL;
+    }
+
+    PyObject *ga_out = PyBytes_FromStringAndSize(
+        NULL, m * k * (Py_ssize_t)sizeof(float));
+    PyObject *gb_out = PyBytes_FromStringAndSize(
+        NULL, k * n * (Py_ssize_t)sizeof(float));
+    if (ga_out == NULL || gb_out == NULL) {
+        Py_XDECREF(ga_out);
+        Py_XDECREF(gb_out);
+        PyBuffer_Release(&g_buf);
+        PyBuffer_Release(&a_buf);
+        PyBuffer_Release(&b_buf);
+        return NULL;
+    }
+    float *g = (float *)g_buf.buf;
+    float *a = (float *)a_buf.buf;
+    float *b = (float *)b_buf.buf;
+    float *ga = (float *)PyBytes_AS_STRING(ga_out);
+    float *gb = (float *)PyBytes_AS_STRING(gb_out);
+
+    for (Py_ssize_t i = 0; i < m; i++) {
+        for (Py_ssize_t k2 = 0; k2 < k; k2++) {
+            double s = 0.0;
+            for (Py_ssize_t j = 0; j < n; j++)
+                s += (double)g[i * n + j] * (double)b[k2 * n + j];
+            ga[i * k + k2] = (float)s;
+        }
+    }
+    for (Py_ssize_t k2 = 0; k2 < k; k2++) {
+        for (Py_ssize_t j = 0; j < n; j++) {
+            double s = 0.0;
+            for (Py_ssize_t i = 0; i < m; i++)
+                s += (double)a[i * k + k2] * (double)g[i * n + j];
+            gb[k2 * n + j] = (float)s;
+        }
+    }
+
+    PyBuffer_Release(&g_buf);
+    PyBuffer_Release(&a_buf);
+    PyBuffer_Release(&b_buf);
+    PyObject *res = PyTuple_Pack(2, ga_out, gb_out);
+    Py_DECREF(ga_out);
+    Py_DECREF(gb_out);
+    return res;
 }
 
 /* --- fused linear + relu ---------------------------------------------- */
@@ -298,6 +388,9 @@ darkcore_fused_sgd(PyObject *self, PyObject *args)
 static PyMethodDef DarkcoreMethods[] = {
     {"matmul", darkcore_matmul, METH_VARARGS,
      "matmul(a, b, m, k, n, block=32) -> bytes: tiled float32 matmul."},
+    {"matmul_grads", darkcore_matmul_grads, METH_VARARGS,
+     "matmul_grads(g, a, b, m, k, n) -> (bytes, bytes): "
+     "grad_a = G @ B.T, grad_b = A.T @ G for a matmul backward."},
     {"fused_linear_relu", darkcore_fused_linear_relu, METH_VARARGS,
      "fused_linear_relu(x, w, b, batch, in_f, out_f) -> (bytes, bytes)."},
     {"fused_sgd", darkcore_fused_sgd, METH_VARARGS,
