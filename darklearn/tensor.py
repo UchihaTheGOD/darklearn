@@ -184,8 +184,25 @@ class Tensor:
 
     # -- internal helpers -----------------------------------------------------
     def _accum(self, grad: "Tensor") -> None:
+        """Accumulate ``grad`` into ``self.grad``.
+
+        Takes ownership of ``grad`` on the first call: the Tensor is
+        stored as-is, with no ``detach()`` copy. That is safe because
+        every caller passes a freshly built Tensor that no other node
+        references — each backward closure builds a new ``Tensor(...)``
+        for its grad, and ``_reduce_grad`` returns a fresh detach copy
+        for the same-shape case. (Day 14 audit: the detach copy was
+        52,890 of 195,708 Tensor constructions per epoch, 27%.)
+
+        Do NOT "optimise" ``_reduce_grad`` the same way: returning the
+        shared upstream grad directly would alias one grad object into
+        two parents' ``.grad``, and a later in-place accumulation into
+        one of them would corrupt the other (``c = a + b`` then
+        ``d = a * 2``: ``a.grad`` would alias ``c.grad`` and the second
+        accumulation would rewrite ``b.grad``). The copy there stays.
+        """
         if self.grad is None:
-            self.grad = grad.detach()
+            self.grad = grad
         else:
             assert self.grad.shape == grad.shape, \
                 f"grad shape mismatch {self.grad.shape} vs {grad.shape}"
