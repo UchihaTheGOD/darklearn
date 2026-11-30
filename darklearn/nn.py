@@ -117,8 +117,10 @@ class Linear(Module):
         self.bias = Tensor.zeros((out_features,), requires_grad=True)
 
     def forward(self, x: Tensor) -> Tensor:
-        # x (batch, in) @ W.T (in, out) -> (batch, out), then + bias (out,)
-        return x @ self.weight.T + self.bias
+        # x (batch, in) @ W.T (in, out) -> (batch, out), then + bias (out,).
+        # matmul_t computes x @ W.T without materialising the transpose
+        # (Day 15: that transpose was 4,422 Tensor constructions/epoch).
+        return x.matmul_t(self.weight) + self.bias
 
     def __repr__(self):
         return f"Linear({self.in_features} -> {self.out_features})"
@@ -288,7 +290,9 @@ def scaled_dot_product_attention(q: Tensor, k: Tensor, v: Tensor,
     if d_k != d_k2 or seq_k != seq_v:
         raise ValueError(f"attention shape mismatch: q {q.shape}, "
                          f"k {k.shape}, v {v.shape}")
-    scores = (q @ k.T) * (1.0 / math.sqrt(d_k))
+    # matmul_t computes q @ k.T without materialising the transpose
+    # (Day 15: that transpose was 1,608 Tensor constructions/epoch).
+    scores = q.matmul_t(k) * (1.0 / math.sqrt(d_k))
     if causal:
         mask = [0.0 if c <= r else -1e9
                 for r in range(seq_q) for c in range(seq_k)]

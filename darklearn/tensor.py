@@ -486,6 +486,69 @@ class Tensor:
         out._backward = _bw
         return out
 
+    def matmul_t(self, other) -> "Tensor":
+        """``self @ other.T`` without materialising the transpose (Day 15).
+
+        ``self`` is (m, k), ``other`` is (n, k); the result is (m, n)
+        with ``out[i, j] = sum_k self[i, k] * other[j, k]``. The inner
+        loop reads both operands row-major, so no transposed copy is
+        built: the audit counted 6,030 forward ``transpose()`` calls
+        per tiny-LM epoch (4,422 from ``Linear.forward``, 1,608 from
+        scaled dot-product attention) plus 6,030 more in their
+        backward closures, and this removes all of them at the two
+        call sites that produce them. Backward uses the same
+        index-arithmetic style as ``__matmul__._bw`` — ``grad_A =
+        G @ B`` and ``grad_B = G.T @ A`` — computed directly from the
+        saved operands, again with no transpose Tensor.
+        """
+        other = self._as_tensor(other)
+        if len(self.shape) != 2 or len(other.shape) != 2:
+            raise ValueError("matmul_t only supports 2-d tensors")
+        m, k1 = self.shape
+        n, k2 = other.shape
+        if k1 != k2:
+            raise ValueError(
+                f"matmul_t shape mismatch {self.shape} @ {other.shape}.T")
+        out_flat = [0.0] * (m * n)
+        for i in range(m):
+            for j in range(n):
+                s = 0.0
+                for k in range(k1):
+                    s += (float(self._data[i * k1 + k])
+                          * float(other._data[j * k1 + k]))
+                out_flat[i * n + j] = s
+        out = self._new(out_flat, (m, n), (self, other), "matmul_t",
+                        lambda: None)
+
+        def _bw():
+            if out.grad is None:
+                return
+            g = out.grad  # (m, n)
+            if self.requires_grad:
+                # grad_A = G @ B  (m, n) @ (n, k) -> (m, k)
+                ga = [0.0] * (m * k1)
+                for i in range(m):
+                    for k in range(k1):
+                        s = 0.0
+                        for j in range(n):
+                            s += (float(g._data[i * n + j])
+                                  * float(other._data[j * k1 + k]))
+                        ga[i * k1 + k] = s
+                self._accum(Tensor(ga, shape=self.shape))
+            if other.requires_grad:
+                # grad_B = G.T @ A  (n, m) @ (m, k) -> (n, k)
+                gb = [0.0] * (n * k2)
+                for j in range(n):
+                    for k in range(k2):
+                        s = 0.0
+                        for i in range(m):
+                            s += (float(g._data[i * n + j])
+                                  * float(self._data[i * k1 + k]))
+                        gb[j * k2 + k] = s
+                other._accum(Tensor(gb, shape=other.shape))
+        out._backward = _bw
+        return out
+
     # -- activations / reductions --------------------------------------------
     def relu(self) -> "Tensor":
         out_flat = [x if x > 0.0 else 0.0 for x in self._data]
