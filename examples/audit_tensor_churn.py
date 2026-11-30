@@ -13,6 +13,16 @@ from, so the fix that follows removes real churn instead of guessing:
   stored on a node), ``_reduce_grad`` (same-shape broadcast grad),
   ``backward`` (the root grad), or user code.
 - ``direct:<site>`` — any other direct ``Tensor(...)`` construction.
+- ``as_tensor:<kind>:<caller>`` (Day 15) — the throwaway wrapper
+  ``Tensor._as_tensor`` builds for a non-Tensor operand, split by
+  what it wraps (``scalar`` for a Python number, ``list`` for a
+  list) and by the op that asked (``Tensor.__add__``, ...). The
+  scalar ones are what the Day 15 fast path removes.
+- ``transpose_from:<caller>`` (Day 15) — ``Tensor.transpose()``
+  calls blamed on the real caller (``Linear.forward``,
+  ``scaled_dot_product_attention``, ...), skipping the ``Tensor.T``
+  property frame. The fix is a transpose-free matmul at the
+  call site, so the site is what matters.
 
 Counts are collected by wrapping ``Tensor.__init__`` / ``Tensor._new``
 with counters (frame inspection only labels the site; the counts are
@@ -41,14 +51,26 @@ from train_tiny_lm_long import TinyGPT, lm_batch
 HERE = Path(__file__).resolve().parent
 
 # Day 13 baseline (2026-11-28, same setup, cProfile counts):
-BASELINE_INIT = 195708
-BASELINE_DETACH = 78267
+# Day 14 baseline (2026-11-29, after the _accum ownership fix):
+BASELINE_INIT = 142818
+BASELINE_DETACH = 25377
 
 
 def _op_of_bw_frame(frame):
     """'Tensor.__matmul__' from a 'Tensor.__matmul__.<locals>._bw' frame."""
     q = frame.f_code.co_qualname
     return q.split(".<locals>")[0] if ".<locals>._bw" in q else q
+
+
+def _real_caller(frame):
+    """Qualname of the frame that caused ``frame``'s call, skipping
+    the ``Tensor.T`` property (``Linear.forward`` calls ``weight.T``,
+    which is what we want to blame, not the property itself)."""
+    caller = frame.f_back
+    while caller is not None and \
+            caller.f_code.co_qualname == "Tensor.T":
+        caller = caller.f_back
+    return caller.f_code.co_qualname if caller is not None else "?"
 
 
 def main():
@@ -89,6 +111,26 @@ def main():
                 counts[f"detach:reduce_grad({_op_of_bw_frame(up)})"] += 1
             else:
                 counts[f"detach:{cq}"] += 1
+        elif q == "Tensor._as_tensor":
+            # Day 15: split the throwaway wrappers by what they wrap —
+            # a Python number (scalar op) vs a list (user construction).
+            x = f.f_locals.get("x")
+            if isinstance(x, bool):
+                kind = "bool"
+            elif isinstance(x, (int, float)):
+                kind = "scalar"
+            elif isinstance(x, (list, tuple)):
+                kind = "list"
+            else:
+                kind = type(x).__name__
+            caller = f.f_back
+            cq = caller.f_code.co_qualname if caller else "?"
+            counts[f"as_tensor:{kind}:{cq}"] += 1
+        elif q == "Tensor.transpose":
+            # Day 15: blame the real caller (Linear vs SDPA), not the
+            # transpose itself — the fix is a transpose-free matmul
+            # at the call site, so the site is what matters.
+            counts[f"transpose_from:{_real_caller(f)}"] += 1
         elif ".<locals>._bw" in q:
             counts[f"bw:{_op_of_bw_frame(f)}"] += 1
         else:
