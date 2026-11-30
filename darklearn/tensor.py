@@ -25,6 +25,16 @@ def _numel(shape: Sequence[int]) -> int:
     return n
 
 
+def _is_scalar(x) -> bool:
+    """True for a Python number usable as a scalar operand (Day 15).
+
+    ``bool`` is excluded on purpose: ``True`` is an ``int`` in Python,
+    but treating it as the scalar 1.0 in the fast path would change
+    what ``x + True`` builds (today it goes through ``_as_tensor``).
+    """
+    return isinstance(x, (int, float)) and not isinstance(x, bool)
+
+
 def _flatten(data) -> tuple[list[float], tuple[int, ...]]:
     """Flatten nested lists / scalars into (flat_list, shape)."""
     if isinstance(data, (int, float)):
@@ -243,7 +253,29 @@ class Tensor:
         raise ValueError(f"cannot broadcast {a.shape} and {b.shape}")
 
     # -- elementwise ops ------------------------------------------------------
+    # Scalar fast path (Day 15): a Python number as the other operand used
+    # to go through ``_as_tensor`` (a throwaway Tensor per op — 4,926 of
+    # them per tiny-LM epoch) plus a broadcast-expansion list. The scalar
+    # path works on ``self._data`` directly, keeps only ``self`` as a
+    # parent (a scalar needs no grad), and records the op as
+    # ``"<op>_scalar"`` so the audit can verify the path is taken.
+    # Backward needs no broadcast reduction — ``out.shape == self.shape``
+    # always — so the grad is built straight from ``out.grad`` (copied
+    # into a fresh Tensor, the same aliasing safety ``_reduce_grad``'s
+    # detach copy gives; see ``_accum``'s docstring, Day 14).
     def __add__(self, other):
+        if _is_scalar(other):
+            s = float(other)
+            out_flat = [a + s for a in self._data]
+            out = self._new(out_flat, self.shape, (self,), "add_scalar",
+                            lambda: None)
+
+            def _bw():
+                if out.grad is not None and self.requires_grad:
+                    self._accum(Tensor(list(out.grad._data),
+                                       shape=self.shape))
+            out._backward = _bw
+            return out
         other = self._as_tensor(other)
         a_flat, b_flat, shape = self._broadcast_add(other)
         out_flat = [a + b for a, b in zip(a_flat, b_flat)]
@@ -264,6 +296,18 @@ class Tensor:
         return self.__add__(other)
 
     def __sub__(self, other):
+        if _is_scalar(other):
+            s = float(other)
+            out_flat = [a - s for a in self._data]
+            out = self._new(out_flat, self.shape, (self,), "sub_scalar",
+                            lambda: None)
+
+            def _bw():
+                if out.grad is not None and self.requires_grad:
+                    self._accum(Tensor(list(out.grad._data),
+                                       shape=self.shape))
+            out._backward = _bw
+            return out
         other = self._as_tensor(other)
         a_flat, b_flat, shape = self._broadcast_add(other)
         out_flat = [a - b for a, b in zip(a_flat, b_flat)]
@@ -284,9 +328,35 @@ class Tensor:
         return out
 
     def __rsub__(self, other):
+        if _is_scalar(other):
+            # scalar - tensor: forward ``s - a``, backward grad is ``-g``.
+            s = float(other)
+            out_flat = [s - a for a in self._data]
+            out = self._new(out_flat, self.shape, (self,), "sub_scalar",
+                            lambda: None)
+
+            def _bw():
+                if out.grad is not None and self.requires_grad:
+                    self._accum(Tensor([-float(gv) for gv in out.grad._data],
+                                       shape=self.shape))
+            out._backward = _bw
+            return out
         return self._as_tensor(other).__sub__(self)
 
     def __mul__(self, other):
+        if _is_scalar(other):
+            s = float(other)
+            out_flat = [a * s for a in self._data]
+            out = self._new(out_flat, self.shape, (self,), "mul_scalar",
+                            lambda: None)
+
+            def _bw():
+                if out.grad is not None and self.requires_grad:
+                    self._accum(Tensor([float(gv) * s
+                                        for gv in out.grad._data],
+                                       shape=self.shape))
+            out._backward = _bw
+            return out
         other = self._as_tensor(other)
         a_flat, b_flat, shape = self._broadcast_add(other)
         out_flat = [a * b for a, b in zip(a_flat, b_flat)]
@@ -311,6 +381,19 @@ class Tensor:
         return self.__mul__(other)
 
     def __truediv__(self, other):
+        if _is_scalar(other):
+            s = float(other)
+            out_flat = [a / s for a in self._data]
+            out = self._new(out_flat, self.shape, (self,), "div_scalar",
+                            lambda: None)
+
+            def _bw():
+                if out.grad is not None and self.requires_grad:
+                    self._accum(Tensor([float(gv) / s
+                                        for gv in out.grad._data],
+                                       shape=self.shape))
+            out._backward = _bw
+            return out
         other = self._as_tensor(other)
         a_flat, b_flat, shape = self._broadcast_add(other)
         out_flat = [a / b for a, b in zip(a_flat, b_flat)]
