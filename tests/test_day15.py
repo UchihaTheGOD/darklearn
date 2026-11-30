@@ -137,6 +137,141 @@ def test_scalar_errors():
         raise AssertionError("x / 0.0 must raise ZeroDivisionError")
 
 
+# -- matmul_t (transpose-free A @ B.T) ---------------------------------------
+
+def _rand_2d(rows, cols, seed):
+    import random
+    rng = random.Random(seed)
+    return [[rng.uniform(-1.0, 1.0) for _ in range(cols)]
+            for _ in range(rows)]
+
+
+def _flat(t):
+    return [float(x) for row in t.tolist() for x in
+            (row if isinstance(row, list) else [row])]
+
+
+def test_matmul_t_forward():
+    for (m, k, n, seed) in [(2, 3, 4, 0), (1, 5, 1, 1), (4, 4, 4, 2),
+                            (3, 2, 5, 3), (5, 1, 3, 4)]:
+        a = Tensor(_rand_2d(m, k, seed), requires_grad=True)
+        b = Tensor(_rand_2d(n, k, seed + 100), requires_grad=True)
+        new = a.matmul_t(b)
+        old = a @ b.T
+        assert new._op == "matmul_t"
+        assert new.shape == (m, n)
+        _close(_flat(new), _flat(old), tol=1e-6)
+
+
+def test_matmul_t_grads():
+    for (m, k, n, seed) in [(2, 3, 4, 0), (3, 2, 5, 3)]:
+        a_vals = _rand_2d(m, k, seed)
+        b_vals = _rand_2d(n, k, seed + 100)
+        a1 = Tensor(a_vals, requires_grad=True)
+        b1 = Tensor(b_vals, requires_grad=True)
+        a1.matmul_t(b1).sum().backward()
+        a2 = Tensor(a_vals, requires_grad=True)
+        b2 = Tensor(b_vals, requires_grad=True)
+        (a2 @ b2.T).sum().backward()
+        _close(_flat(a1.grad), _flat(a2.grad), tol=1e-5)
+        _close(_flat(b1.grad), _flat(b2.grad), tol=1e-5)
+    # gradcheck (1-d input reshaped inside, as in Day 14's fan-out test).
+    w = Tensor([[2.0, 0.5, -1.0]])
+    assert gradcheck(lambda t: t.reshape((1, 3)).matmul_t(w).sum(),
+                     Tensor([1.0, 2.0, 3.0], requires_grad=True))
+
+
+def test_matmul_t_linear_parity():
+    # Same seed -> same weights: the Linear forward (matmul_t) must
+    # match the old formula x @ W.T + b in values and in grads.
+    from darklearn import Linear
+    x_vals = _rand_2d(2, 4, 7)
+    lin1 = Linear(4, 3, seed=1)
+    lin2 = Linear(4, 3, seed=1)
+    x1 = Tensor(x_vals, requires_grad=True)
+    x2 = Tensor(x_vals, requires_grad=True)
+    y1 = lin1(x1)
+    y2 = x2 @ lin2.weight.T + lin2.bias
+    _close(_flat(y1), _flat(y2), tol=1e-6)
+    y1.sum().backward()
+    y2.sum().backward()
+    _close(_flat(lin1.weight.grad), _flat(lin2.weight.grad), tol=1e-5)
+    _close(_flat(lin1.bias.grad), _flat(lin2.bias.grad), tol=1e-5)
+    _close(_flat(x1.grad), _flat(x2.grad), tol=1e-5)
+
+
+def test_matmul_t_sdpa_parity():
+    # SDPA (now matmul_t inside) vs the same math written out with
+    # @ and .T — values and grads must match, causal or not.
+    import math
+    from darklearn import scaled_dot_product_attention
+    for causal in (False, True):
+        q_vals = _rand_2d(4, 6, 11)
+        k_vals = _rand_2d(4, 6, 12)
+        v_vals = _rand_2d(4, 5, 13)
+        q1 = Tensor(q_vals, requires_grad=True)
+        k1 = Tensor(k_vals, requires_grad=True)
+        v1 = Tensor(v_vals, requires_grad=True)
+        out1 = scaled_dot_product_attention(q1, k1, v1, causal=causal)
+        q2 = Tensor(q_vals, requires_grad=True)
+        k2 = Tensor(k_vals, requires_grad=True)
+        v2 = Tensor(v_vals, requires_grad=True)
+        scores = (q2 @ k2.T) * (1.0 / math.sqrt(6))
+        if causal:
+            mask = [0.0 if c <= r else -1e9
+                    for r in range(4) for c in range(4)]
+            scores = scores + Tensor(mask, shape=(4, 4))
+        out2 = scores.softmax(dim=-1) @ v2
+        _close(_flat(out1), _flat(out2), tol=1e-5)
+        out1.sum().backward()
+        out2.sum().backward()
+        _close(_flat(q1.grad), _flat(q2.grad), tol=1e-4)
+        _close(_flat(k1.grad), _flat(k2.grad), tol=1e-4)
+        _close(_flat(v1.grad), _flat(v2.grad), tol=1e-4)
+
+
+def _graph_ops(node, seen=None):
+    if seen is None:
+        seen = set()
+    if id(node) in seen:
+        return set()
+    seen.add(id(node))
+    ops = {node._op}
+    for p in node._prev:
+        ops |= _graph_ops(p, seen)
+    return ops
+
+
+def test_matmul_t_builds_no_transpose_node():
+    # The point of matmul_t: no "transpose" node anywhere in the graph.
+    a = Tensor(_rand_2d(2, 3, 0), requires_grad=True)
+    b = Tensor(_rand_2d(4, 3, 1), requires_grad=True)
+    out = a.matmul_t(b)
+    assert "transpose" not in _graph_ops(out)
+    from darklearn import Linear
+    lin = Linear(4, 3, seed=1)
+    x = Tensor(_rand_2d(2, 4, 2), requires_grad=True)
+    assert "transpose" not in _graph_ops(lin(x))
+
+
+def test_matmul_t_errors():
+    a = Tensor(_rand_2d(2, 3, 0))
+    b = Tensor(_rand_2d(4, 3, 1))
+    c = Tensor(_rand_2d(4, 2, 2))
+    try:
+        _ = a.matmul_t(c)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("matmul_t with k mismatch must raise")
+    try:
+        _ = Tensor([1.0, 2.0]).matmul_t(Tensor([1.0, 2.0]))
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("matmul_t on 1-d tensors must raise")
+
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_") and callable(fn):
