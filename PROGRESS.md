@@ -1234,3 +1234,189 @@ tokenizer checkpoints)
    sink and the tape has none, so measure whether the tape is
    actually faster end to end before committing to it.
 5. Write Day 15 entry in this file. Keep each slice to its own small commit.
+
+## Day 15 — 2026-11-30 — v0.1.0-day15 (Month 6 — scalar fast path, transpose-free matmul, tape assessment)
+
+### Built
+- Audit finer labels (`examples/audit_tensor_churn.py`): the
+  throwaway wrappers are now split by what they wrap
+  (`as_tensor:scalar:<caller>` vs `as_tensor:list:<caller>`) and
+  transposes are blamed on the real caller
+  (`transpose_from:<caller>`, skipping the `Tensor.T` property
+  frame). Baseline constants updated to the Day 14 numbers
+  (142,818 constructions, 25,377 detach calls per epoch).
+- Scalar fast path in `darklearn/tensor.py`: `__add__`, `__sub__`,
+  `__rsub__`, `__mul__`, `__truediv__` handle a Python number
+  natively (module helper `_is_scalar`, `bool` deliberately
+  excluded so `x + True` keeps the old path). No `_as_tensor`
+  wrapper, no broadcast-expansion list, only `self` as a parent,
+  op recorded as `"<op>_scalar"` so the audit verifies the path
+  is taken. Backward needs no broadcast reduction
+  (`out.shape == self.shape` always) — the grad is built straight
+  from `out.grad` into a fresh Tensor, the same aliasing safety
+  `_reduce_grad`'s detach copy gives (Day 14 rule kept).
+  `__radd__` / `__rmul__` need no change (they delegate to the
+  fast path); `mean()` goes through it via `sum() / numel`.
+- `Tensor.matmul_t(other)` in `darklearn/tensor.py`: `self @
+  other.T` computed directly — the inner loop reads both operands
+  row-major, no transposed copy is built, and backward computes
+  `grad_A = G @ B` and `grad_B = G.T @ A` with the same
+  index-arithmetic style as `__matmul__._bw`, again with no
+  transpose Tensor. `Linear.forward` and
+  `scaled_dot_product_attention` use it (the only two `.T` call
+  sites in the library).
+- `examples/bench_tape_vs_tensor.py`: trains the Day 1 MLP
+  (2 -> 8 -> 1) on the same synthetic data from the same initial
+  weights with both engines, same optimizer step
+  (`fused_sgd_step`, C when built) so only forward+backward
+  differ. The tape path builds a fresh Tape + leaves per step
+  (one backward per tape) and that leaf-copy cost is inside its
+  timing; its loss is built from tape ops only
+  (`pred + y * -1.0`, `sum() * (1/64)` — CoreTensor has no sub
+  or div).
+- `tests/test_day15.py`: 12 new tests. `__version__` bumped to
+  `0.1.0-day15`.
+
+### Measured results (2026-11-30, Python 3.12.3, gcc 13.3, local VM)
+- **Audit — where the churn was (Day 14 baseline, before Day 15):**
+  scalar `_as_tensor` 4,926/epoch — mul 4,020 (GELU's `0.5 * x`
+  and friends + SDPA's `* (1/sqrt(d_k))`), add 804 (GELU's
+  `1 + tanh(...)`), div 102 (`mean()`); no list `_as_tensor`
+  at all in the epoch. Forward transposes 6,030/epoch —
+  `Linear.forward` 4,422, SDPA 1,608 — plus 6,030 in their
+  backward closures.
+- **Audit — after the fixes (same setup, counters on):**
+  scalar path: **133,770** constructions (was 142,818,
+  **-9,048, -6.3%**), detach 20,451 (was 25,377, -4,926);
+  `op:mul_scalar` 4,020 + `op:add_scalar` 804 appear and
+  `as_tensor:scalar:*` is gone. matmul_t: **121,710**
+  (was 133,770, **-12,060** — exactly the 6,030 forward +
+  6,030 backward transposes); `transpose_from:*` and
+  `bw:Tensor.transpose` are gone entirely. Combined:
+  **142,818 -> 121,710 (-21,108, -14.8%)**, detach
+  **25,377 -> 20,451 (-19.4%)**, graph nodes unchanged (45,126).
+- **Epoch time, in-process A/B** (alternating new/old in one
+  process, same method as Day 14): new 28.62s / 28.34s (mean
+  28.48s), old 31.17s / 31.40s (mean 31.29s) — **1.10x,
+  ~2.8s/epoch, ~9% faster**. The construction count fell 15%
+  but the epoch only 10%: construction was never the dominant
+  cost (same lesson as Days 3/13/14).
+- **Re-profile** (`profile_train_step.py`, both fixes in):
+  full epoch **28.35s** (Day 13: 32.58s); data 0.00s (0.0%),
+  forward 9.33s (32.9%, Day 13: 10.52s), backward + clip +
+  step 19.03s (67.1%, Day 13: 22.05s). Backward's share barely
+  moved (67.7% -> 67.1%) — forward sped up too, so the split
+  is stable. cProfile top sink is now `Tensor.matmul_t._bw`
+  (26.86s own / 28.31s cumulative over 6,030 calls): the two
+  O(m·n·k) Python grad loops are the remaining cost, not the
+  closures or the constructions (`Tensor.__init__` is down to
+  121,710 calls, 1.16s own).
+- **matmul_t per call** (forward+backward, timeit, 50 reps):
+  (8,16)@(16,16) 1.08 ms vs 1.20 ms old (**1.11x**);
+  (8,16)@(384,16) 29.08 ms vs 30.96 ms (**1.06x**);
+  (8,64)@(16,64) 4.66 ms vs 5.79 ms (**1.24x**). Modest, as
+  expected — it removes 2 transpose constructions + 2
+  transpose loops, but the matmul loops dominate.
+- **Tape vs Tensor** (`bench_tape_vs_tensor.py`, 200 full-batch
+  steps, SGD lr 0.5 momentum 0.9): Tensor 1.30–1.31 ms/step,
+  tape 0.51 ms/step — **ratio 0.39x, the tape is ~2.6x faster**
+  on this MLP; both 0.3624 -> 0.0000, final-loss gap 0.0000,
+  7 tape records/step. The tape's win is real here: no per-op
+  closures, no per-op Tensor constructions, fused linear+ReLU.
+  Plain SGD lr 0.5 without momentum stalls on this surface
+  (0.3624 -> 0.3346 in 200 steps); lr 1.0 diverges (56.5),
+  lr 2.0+ goes to nan — momentum 0.9 is what makes both paths
+  converge, and it is the same fused step on both.
+
+### Test results (2026-11-30, Python 3.12.3, local VM)
+- `python3 tests/test_day15.py` — **12/12 PASS**:
+  `test_scalar_forward_and_op_names`, `test_scalar_grads`,
+  `test_scalar_gradcheck`, `test_scalar_no_grad_path`,
+  `test_scalar_fanout_no_aliasing`, `test_scalar_errors`,
+  `test_matmul_t_forward`, `test_matmul_t_grads`,
+  `test_matmul_t_linear_parity`, `test_matmul_t_sdpa_parity`,
+  `test_matmul_t_builds_no_transpose_node`, `test_matmul_t_errors`
+- Full suite: **108/108 PASS** (Day 1: 7, Day 2: 7, Day 4: 7,
+  Day 5: 4, Day 6: 7, Day 7: 7, Day 8: 11, Day 9: 8, Day 10: 8,
+  Day 11: 4, Day 12: 9, Day 13: 3, Day 14: 6, Day 15: 12,
+  DarkCore: 8)
+- `python3 examples/train_mlp.py` — **loss 0.3624 -> 0.0000** (unchanged)
+- `python3 examples/tiny_gpt.py` — **loss 11.2851 -> 0.0001** (unchanged)
+- `python3 examples/bench_tape_vs_tensor.py` — **tape 0.39x the
+  Tensor time, gap 0.0000** (see above)
+- `python3 examples/audit_tensor_churn.py` — **121,710
+  constructions** (was 142,818)
+- `python3 examples/profile_train_step.py` — **epoch 28.35s,
+  backward 67.1%** (see above)
+
+### Honest notes
+- The tape-vs-Tensor verdict is scoped to the MLP on purpose:
+  the tape cannot run TinyGPT yet (no gather/Embedding,
+  LayerNorm, softmax, GELU, sub or div), so the 2.6x is a
+  per-step win on a 7-record graph, not a training speedup
+  claim for the transformer. Whether the tape stays faster on
+  a full TinyGPT is still open — it needs those ops first.
+- The scalar backward still builds one fresh grad Tensor per
+  op (the `_reduce_grad` detach copy just moved to a direct
+  construction) — the forward wrappers are gone, the backward
+  copies are not. The next big block is the `_reduce_grad`
+  same-shape copies themselves: `detach:reduce_grad(__add__)`
+  is now the top site at 15,978/epoch. Removing them needs the
+  Day 14 aliasing rule to survive — the design is sketched in
+  the Day 16 plan (shared ownership + copy-on-write in
+  `_accum`), deliberately not rushed into this day.
+- `bool` is excluded from the scalar fast path on purpose:
+  `x + True` still takes the old `_as_tensor` path, so its
+  behaviour is byte-identical to before (pinned by test).
+- The 1.10x epoch speedup is the controlled A/B number. The
+  profile script's 28.35s vs Day 13's 32.58s is the same
+  direction but across days on a shared VM — do not quote it
+  as the speedup; the A/B (28.48s vs 31.29s, same process) is
+  the honest one.
+
+### Bugs fixed during Day 15
+1. Test bug: the first `matmul_t` gradcheck passed a 1-d tensor
+   to `matmul_t` (it needs 2-d; gradcheck only supports 1-d
+   inputs) — reshaped to (1, 3) inside the checked function,
+   same fix as Day 14's fan-out test.
+2. Example bug: `Sequential` is not subscriptable — the shared
+   weights in `bench_tape_vs_tensor.py` are now read from named
+   `Linear` layers instead of `model[0]` / `model[2]`.
+3. Example bug: `bench_tape_vs_tensor.py` first reused the same
+   input CoreTensors across fresh Tapes — a value registered on
+   one tape cannot be used on another (`ValueError: CoreTensor
+   belongs to a different Tape`). Inputs are now built fresh
+   inside each step's loss function.
+4. Example bug (caught before running): the first tape run used
+   plain SGD lr 0.5 and the loss barely moved (0.3624 ->
+   0.3346); lr 1.0 diverged and lr 2.0+ went to nan. Momentum
+   0.9 (same fused step both paths) converges to 0.0000.
+
+### Push notes
+- Push (1/6) was interrupted by a service restart mid-call;
+  the head stayed at Day 14's `d6bfaf0d`, so nothing had landed
+  and the retry succeeded as `1ffa7891` (same pattern as Days
+  6/12/14).
+
+### Day 16 — next tasks (Month 6 — optimise, profile-guided)
+1. `_reduce_grad` shared ownership: return the upstream grad
+   directly instead of a detach copy, and give `_accum` a
+   `_shared` flag with copy-on-write on the second accumulation
+   (the stored grad is only ever mutated after a copy if it was
+   stored shared). Measure first: the detach copies are now the
+   top audit sites (`detach:reduce_grad(__add__)` 15,978/epoch).
+   Must keep the Day 14 fan-out test passing AND add a test that
+   reads an intermediate `.grad` after backward (copy-on-write
+   is what keeps that value correct).
+2. `matmul_t` backward is the new top cProfile sink (two Python
+   grad loops per call): try a C matmul-grad path for it (reuse
+   Day 14's `matmul_grads_c` pattern — one call, both grads) +
+   benchmark vs today's 1.06–1.24x per-call numbers.
+3. Tape ops gap: add `sub` / `div` (and a `gather_rows`-style
+   lookup) to CoreTensor so a bigger model can run on the tape;
+   re-run the tape-vs-tensor comparison on a deeper MLP and
+   report whether the 2.6x holds as the graph grows.
+4. README: short "Performance" note (scalar fast path,
+   `matmul_t`, tape vs Tensor numbers) so the Month 6 work is
+   visible from the front page.
+5. Write Day 16 entry in this file. Keep each slice to its own small commit.

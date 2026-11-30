@@ -154,9 +154,9 @@ def main():
     total = counts["init_total"]
     print(f"\none epoch: {elapsed:.2f}s (counters on), "
           f"{total} Tensor.__init__ calls "
-          f"(Day 13 baseline: {BASELINE_INIT})")
+          f"(Day 14 baseline: {BASELINE_INIT})")
     print(f"detach calls: {counts['detach_total']} "
-          f"(Day 13 baseline: {BASELINE_DETACH})")
+          f"(Day 14 baseline: {BASELINE_DETACH})")
     print(f"graph nodes (_new): {sum(op_counts.values())}")
     print(f"\n{'site':>42} {'count':>9} {'share':>7}")
     for site, n in counts.most_common():
