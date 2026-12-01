@@ -95,6 +95,8 @@ class Tensor:
         self.shape: tuple[int, ...] = tuple(inferred)
         self.requires_grad = bool(requires_grad)
         self.grad: Tensor | None = None
+        self._grad_shared: bool = False  # Day 16: True when ``grad`` is
+        # also referenced elsewhere (see ``_accum`` / ``_reduce_grad``).
         self._prev: tuple[Tensor, ...] = tuple(_prev)
         self._op = _op
         self._backward = _backward or (lambda: None)
@@ -162,6 +164,7 @@ class Tensor:
 
     def zero_grad(self) -> None:
         self.grad = None
+        self._grad_shared = False
 
     @property
     def T(self) -> "Tensor":
@@ -193,7 +196,7 @@ class Tensor:
         return result
 
     # -- internal helpers -----------------------------------------------------
-    def _accum(self, grad: "Tensor") -> None:
+    def _accum(self, grad: "Tensor", _shared: bool = False) -> None:
         """Accumulate ``grad`` into ``self.grad``.
 
         Takes ownership of ``grad`` on the first call: the Tensor is
@@ -204,18 +207,34 @@ class Tensor:
         for the same-shape case. (Day 14 audit: the detach copy was
         52,890 of 195,708 Tensor constructions per epoch, 27%.)
 
-        Do NOT "optimise" ``_reduce_grad`` the same way: returning the
-        shared upstream grad directly would alias one grad object into
-        two parents' ``.grad``, and a later in-place accumulation into
-        one of them would corrupt the other (``c = a + b`` then
-        ``d = a * 2``: ``a.grad`` would alias ``c.grad`` and the second
-        accumulation would rewrite ``b.grad``). The copy there stays.
+        Day 16 — shared ownership + copy-on-write: ``_reduce_grad``
+        now returns the upstream grad itself instead of a detach
+        copy when the shapes already match (that copy was the top
+        audit site: ``detach:reduce_grad(__add__)`` 15,978/epoch),
+        so several parents can share one grad object. Callers that
+        hand over such a shared grad pass ``_shared=True``; the
+        flag is remembered in ``_grad_shared``, and the *second*
+        accumulation into this node copies the stored grad first —
+        so a later in-place ``+=`` can never rewrite a grad another
+        node is still reading. The Day 14 aliasing rule survives:
+        ``c = a + b`` then ``d = a * 2`` still gives ``a.grad == 3``
+        (1 via ``c`` + 2 via ``d``) while ``c.grad`` stays 1 — the
+        copy-on-write is what keeps that value correct (pinned by
+        ``test_day16.py``).
         """
         if self.grad is None:
             self.grad = grad
+            self._grad_shared = bool(_shared)
         else:
             assert self.grad.shape == grad.shape, \
                 f"grad shape mismatch {self.grad.shape} vs {grad.shape}"
+            if self._grad_shared:
+                # Copy-on-write: someone else still references the
+                # stored grad (an op output's ``.grad``, or a sibling
+                # parent's ``.grad``) — copy before mutating it.
+                self.grad = Tensor(list(self.grad._data),
+                                   shape=self.grad.shape)
+                self._grad_shared = False
             for i in range(self.grad.numel):
                 self.grad._data[i] += grad._data[i]
 
@@ -286,9 +305,9 @@ class Tensor:
                 return
             g = out.grad
             if self.requires_grad:
-                self._accum(self._reduce_grad(g, self.shape))
+                self._accum(self._reduce_grad(g, self.shape), _shared=True)
             if other.requires_grad:
-                other._accum(self._reduce_grad(g, other.shape))
+                other._accum(self._reduce_grad(g, other.shape), _shared=True)
         out._backward = _bw
         return out
 
@@ -318,7 +337,7 @@ class Tensor:
                 return
             g = out.grad
             if self.requires_grad:
-                self._accum(self._reduce_grad(g, self.shape))
+                self._accum(self._reduce_grad(g, self.shape), _shared=True)
             if other.requires_grad:
                 # grad of -b
                 neg = Tensor([-float(x) for x in self._reduce_grad(g, other.shape)._data],
@@ -369,11 +388,11 @@ class Tensor:
             if self.requires_grad:
                 ga = Tensor([float(gv) * bv for gv, bv in zip(g._data, b_flat)],
                             shape=shape)
-                self._accum(self._reduce_grad(ga, self.shape))
+                self._accum(self._reduce_grad(ga, self.shape), _shared=True)
             if other.requires_grad:
                 gb = Tensor([float(gv) * av for gv, av in zip(g._data, a_flat)],
                             shape=shape)
-                other._accum(self._reduce_grad(gb, other.shape))
+                other._accum(self._reduce_grad(gb, other.shape), _shared=True)
         out._backward = _bw
         return out
 
@@ -406,12 +425,12 @@ class Tensor:
             if self.requires_grad:
                 ga = Tensor([float(gv) / bv for gv, bv in zip(g._data, b_flat)],
                             shape=shape)
-                self._accum(self._reduce_grad(ga, self.shape))
+                self._accum(self._reduce_grad(ga, self.shape), _shared=True)
             if other.requires_grad:
                 gb = Tensor([-float(gv) * av / (bv * bv)
                              for gv, av, bv in zip(g._data, a_flat, b_flat)],
                             shape=shape)
-                other._accum(self._reduce_grad(gb, other.shape))
+                other._accum(self._reduce_grad(gb, other.shape), _shared=True)
         out._backward = _bw
         return out
 
@@ -427,9 +446,17 @@ class Tensor:
         return out
 
     def _reduce_grad(self, grad: "Tensor", target_shape) -> "Tensor":
-        """Reduce a broadcast grad back to target_shape."""
+        """Reduce a broadcast grad back to target_shape.
+
+        Same shape: returns ``grad`` itself, no copy (Day 16). The
+        caller must pass it to ``_accum`` with ``_shared=True`` —
+        the grad is also the op output's ``.grad`` (and possibly a
+        sibling parent's), so ``_accum``'s copy-on-write protects
+        it on a second accumulation. Broadcast reductions still
+        build a fresh Tensor, which no one else references.
+        """
         if grad.shape == target_shape:
-            return grad.detach()
+            return grad
         if target_shape == ():
             return Tensor([sum(float(x) for x in grad._data)], shape=())
         if len(grad.shape) == 2 and len(target_shape) == 1:
@@ -813,7 +840,9 @@ class Tensor:
             raise ValueError("backward() needs a scalar tensor or explicit grad")
         if grad is None:
             grad = Tensor([1.0], shape=())
-        self.grad = grad.detach() if self.grad is None else self.grad
+        if self.grad is None:
+            self.grad = grad.detach()
+            self._grad_shared = False  # the root grad is a fresh copy
         # topological order (post-order DFS)
         topo: list[Tensor] = []
         visited: set[int] = set()
