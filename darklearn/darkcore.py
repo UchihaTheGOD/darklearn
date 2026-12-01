@@ -18,7 +18,8 @@ what is ours is *how the engine is built*:
 3. **Tape autograd**: no per-op closures, no recursive DFS. A ``Tape``
    holds a flat list of values and a flat list of records
    ``(op_code, out_idx, in_idx_tuple, saved)`` where op codes are small
-   ints (1=ADD, 2=MUL, 3=MATMUL, 4=RELU, 5=SUM, 6=FUSED_LINEAR_RELU).
+   ints (1=ADD, 2=MUL, 3=MATMUL, 4=RELU, 5=SUM, 6=FUSED_LINEAR_RELU,
+   7=SUB, 8=DIV, 9=GATHER).
    ``backward()`` is a single iterative loop over the tape in reverse.
 4. **Buffer pool**: ``BufferPool`` recycles scratch ``array('f')``
    buffers (transposes and matmul temporaries in backward, plus the
@@ -55,9 +56,11 @@ OP_MATMUL = 3
 OP_RELU = 4
 OP_SUM = 5
 OP_FUSED_LINEAR_RELU = 6
+OP_SUB = 7
+OP_DIV = 8
 
 OP_NAMES = {0: "none", 1: "add", 2: "mul", 3: "matmul", 4: "relu",
-            5: "sum", 6: "fused_linear_relu"}
+            5: "sum", 6: "fused_linear_relu", 7: "sub", 8: "div"}
 
 DEFAULT_BLOCK = 32
 
@@ -548,6 +551,62 @@ class Tape:
                     pool.release(gb)
                     if a_owned:
                         pool.release(a_full)
+            elif op == OP_SUB:
+                a, b = values[ins[0]], values[ins[1]]
+                # grad wrt a = g (reduced); grad wrt b = -g (reduced).
+                # The negated grad is pooled scratch, released after
+                # _accum (which copies, so nothing it keeps points
+                # at it) — same pattern as the MUL branch.
+                if a.requires_grad:
+                    red, owned = _reduce_grad_into(g, out_t.shape,
+                                                   a.shape, pool)
+                    self._accum(ins[0], red)
+                    if owned:
+                        pool.release(red)
+                if b.requires_grad:
+                    neg = pool.acquire_dirty(out_t.numel)
+                    for i in range(out_t.numel):
+                        neg[i] = -g[i]
+                    red, owned = _reduce_grad_into(neg, out_t.shape,
+                                                   b.shape, pool)
+                    self._accum(ins[1], red)
+                    if owned:
+                        pool.release(red)
+                    pool.release(neg)
+            elif op == OP_DIV:
+                a, b = values[ins[0]], values[ins[1]]
+                # grad wrt a = g / b; grad wrt b = -g * a / b**2
+                # (both expanded to out shape, then reduced). The
+                # expansions are computed once and shared by the two
+                # grads; everything pooled is released after _accum.
+                if not (a.requires_grad or b.requires_grad):
+                    continue
+                b_full, b_owned = _expand_into(b, out_t.shape, pool)
+                a_full, a_owned = _expand_into(a, out_t.shape, pool)
+                if a.requires_grad:
+                    ga = pool.acquire_dirty(out_t.numel)
+                    for i in range(out_t.numel):
+                        ga[i] = g[i] / b_full[i]
+                    red, owned = _reduce_grad_into(ga, out_t.shape,
+                                                   a.shape, pool)
+                    self._accum(ins[0], red)
+                    if owned:
+                        pool.release(red)
+                    pool.release(ga)
+                if b.requires_grad:
+                    gb = pool.acquire_dirty(out_t.numel)
+                    for i in range(out_t.numel):
+                        gb[i] = -g[i] * a_full[i] / (b_full[i] * b_full[i])
+                    red, owned = _reduce_grad_into(gb, out_t.shape,
+                                                   b.shape, pool)
+                    self._accum(ins[1], red)
+                    if owned:
+                        pool.release(red)
+                    pool.release(gb)
+                if a_owned:
+                    pool.release(a_full)
+                if b_owned:
+                    pool.release(b_full)
             elif op == OP_MATMUL:
                 a, b = values[ins[0]], values[ins[1]]
                 m, k = a.shape
@@ -761,6 +820,30 @@ class CoreTensor:
     def __rmul__(self, other):
         return self.__mul__(other)
 
+    def __sub__(self, other):
+        other = self._as_core(other)
+        a_flat, b_flat, shape = _broadcast_pair(self, other)
+        out = array("f", [float(a) - float(b) for a, b in zip(a_flat, b_flat)])
+        tape, _ = self._tape_for(other)
+        if tape is None:
+            return CoreTensor(out, shape)
+        return tape._new(out, shape, OP_SUB, (self, other), None)
+
+    def __rsub__(self, other):
+        return self._as_core(other).__sub__(self)
+
+    def __truediv__(self, other):
+        other = self._as_core(other)
+        a_flat, b_flat, shape = _broadcast_pair(self, other)
+        out = array("f", [float(a) / float(b) for a, b in zip(a_flat, b_flat)])
+        tape, _ = self._tape_for(other)
+        if tape is None:
+            return CoreTensor(out, shape)
+        return tape._new(out, shape, OP_DIV, (self, other), None)
+
+    def __rtruediv__(self, other):
+        return self._as_core(other).__truediv__(self)
+
     def __matmul__(self, other):
         other = self._as_core(other)
         if len(self.shape) != 2 or len(other.shape) != 2:
@@ -920,7 +1003,7 @@ def fused_sgd_step(params, grads, lr: float, momentum: float = 0.0,
 
 __all__ = [
     "OP_NONE", "OP_ADD", "OP_MUL", "OP_MATMUL", "OP_RELU", "OP_SUM",
-    "OP_FUSED_LINEAR_RELU", "OP_NAMES", "DEFAULT_BLOCK",
+    "OP_FUSED_LINEAR_RELU", "OP_SUB", "OP_DIV", "OP_NAMES", "DEFAULT_BLOCK",
     "C_AVAILABLE", "c_available",
     "BufferPool", "Tape", "CoreTensor",
     "matmul_tiled", "matmul_tiled_into", "matmul_rows", "matmul_rows_into",

@@ -159,6 +159,106 @@ def test_matmul_t_backward_uses_c_grads():
           f"test_matmul_t_backward_uses_c_grads)")
 
 
+# -- CoreTensor sub / div -------------------------------------------------------
+
+def _tape_gradcheck(fn, a_vals, b_vals, tol=1e-2):
+    """Numeric vs analytic grads for a tape function of two leaves.
+
+    ``fn(a, b)`` must return a scalar CoreTensor on a fresh Tape.
+    Finite differences on each element of ``a`` and ``b``.
+    """
+    from darklearn.darkcore import CoreTensor, Tape
+    eps = 1e-3
+
+    def run(av, bv):
+        tape = Tape()
+        a = tape.leaf(list(av), shape=(len(av),))
+        b = tape.leaf(list(bv), shape=(len(bv),))
+        loss = fn(a, b)
+        loss.backward()
+        return loss.item(), list(a.grad), list(b.grad)
+
+    val, ga, gb = run(a_vals, b_vals)
+    for which in (0, 1):
+        for i in range(len(a_vals) if which == 0 else len(b_vals)):
+            up = list(a_vals) if which == 0 else list(b_vals)
+            dn = list(up)
+            up[i] += eps
+            dn[i] -= eps
+            vp, _, _ = run(up, b_vals) if which == 0 else run(a_vals, up)
+            vm, _, _ = run(dn, b_vals) if which == 0 else run(a_vals, dn)
+            num = (vp - vm) / (2 * eps)
+            ana = ga[i] if which == 0 else gb[i]
+            assert abs(ana - num) < tol, (
+                f"grad mismatch leaf {which}[{i}]: analytic {ana}, "
+                f"numeric {num}")
+
+
+def test_core_sub_div_forward():
+    from darklearn.darkcore import CoreTensor, Tape
+    tape = Tape()
+    a = tape.leaf([6.0, 8.0, 10.0])
+    b = tape.leaf([2.0, 4.0, 5.0])
+    _close((a - b).tolist(), [4.0, 4.0, 5.0])
+    _close((a / b).tolist(), [3.0, 2.0, 2.0])
+    _close((10.0 - a).tolist(), [4.0, 2.0, 0.0])
+    _close((24.0 / a).tolist(), [4.0, 3.0, 2.4])
+    _close((a - 1.0).tolist(), [5.0, 7.0, 9.0])
+    _close((a / 2.0).tolist(), [3.0, 4.0, 5.0])
+    # No tape: plain values still work.
+    x = CoreTensor([6.0, 8.0])
+    _close((x - 2.0).tolist(), [4.0, 6.0])
+    _close((x / 2.0).tolist(), [3.0, 4.0])
+
+
+def test_core_sub_div_grads():
+    from darklearn.darkcore import CoreTensor, Tape
+    tape = Tape()
+    a = tape.leaf([6.0, 8.0])
+    b = tape.leaf([2.0, 4.0])
+    loss = ((a - b) / b).sum()
+    loss.backward()
+    # d/da = 1/b = [0.5, 0.25]; d/db = -(a/b + 1)/b ... via the chain:
+    # loss = sum(a/b - 1), d/db = -a/b^2 = [-1.5, -0.5].
+    _close(list(a.grad), [0.5, 0.25])
+    _close(list(b.grad), [-1.5, -0.5])
+    # Broadcast: (2, 2) minus a (2,) row.
+    tape2 = Tape()
+    m = tape2.leaf([1.0, 2.0, 3.0, 4.0], shape=(2, 2))
+    r = tape2.leaf([10.0, 20.0])
+    ((m - r) / 2.0).sum().backward()
+    _close(list(m.grad), [0.5, 0.5, 0.5, 0.5])
+    _close(list(r.grad), [-1.0, -1.0])
+
+
+def test_core_sub_div_gradcheck():
+    _tape_gradcheck(lambda a, b: ((a - b) * (a - b)).sum(),
+                    [1.0, 2.0, 3.0], [0.5, -1.0, 2.0])
+    _tape_gradcheck(lambda a, b: (a / b).sum(),
+                    [2.0, 3.0, 4.0], [1.0, 2.0, 0.5])
+    _tape_gradcheck(lambda a, b: ((a - 1.0) / (b + 2.0)).sum(),
+                    [1.5, 2.5], [0.5, 1.5])
+
+
+def test_core_sub_div_errors():
+    from darklearn.darkcore import CoreTensor, Tape
+    tape = Tape()
+    a = tape.leaf([1.0, 2.0])
+    b = tape.leaf([0.0, 1.0])
+    try:
+        (a / b).tolist()
+    except ZeroDivisionError:
+        pass
+    else:
+        raise AssertionError("div by zero must raise ZeroDivisionError")
+    try:
+        (a - tape.leaf([1.0, 2.0, 3.0])).tolist()
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("shape mismatch must raise ValueError")
+
+
 if __name__ == "__main__":
     for name, fn in sorted(list(globals().items())):
         if name.startswith("test_") and callable(fn):
