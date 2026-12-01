@@ -73,6 +73,46 @@ See `examples/train_tiny_lm.py` (tiny LM + checkpoint) and
 `examples/train_tiny_lm_long.py` (longer corpus, cosine schedule,
 checkpoint callback) for full working versions.
 
+## Performance (Month 6 — measured, not claimed)
+
+Optimisation is profile-guided: `examples/profile_train_step.py`
+(cProfile + a wall-clock phase split) and
+`examples/audit_tensor_churn.py` (Tensor constructions per epoch)
+decide what gets optimised, and every number below was measured
+on this VM (Python 3.12.3, gcc 13.3) — rerun the scripts to
+reproduce them. Run-to-run times move on a shared VM; the
+in-process A/B numbers are the controlled ones.
+
+- **Scalar fast path** (Day 15): a Python number as an operand no
+  longer goes through a throwaway Tensor + broadcast list.
+  Audit: 142,818 -> 133,770 constructions/epoch.
+- **`Tensor.matmul_t`** (Day 15): `self @ other.T` without
+  materialising the transpose — removes 12,060 transpose
+  constructions/epoch. Audit: 133,770 -> 121,710.
+- **Shared grads + copy-on-write** (Day 16): `_reduce_grad`
+  returns the upstream grad itself instead of a detach copy, and
+  `_accum` copies before mutating a shared grad. Audit:
+  121,710 -> 105,195 constructions/epoch; detach calls
+  20,451 -> 51 (only the per-epoch root grads remain).
+- **C matmul grads** (Day 14 tape, Day 16 `matmul_t`): one C call
+  for both grads of a matmul backward. `matmul_t` forward+backward
+  per call: 2.5–3.3x vs the Python loops (same process A/B).
+- **Epoch, tiny LM** (story corpus, seq 8, d_model 16, 2 blocks):
+  Day 13: 32.58s (backward 67.7%); Day 15: 28.35s (backward
+  67.1%); Day 16: **14.42s (backward 33.3%)** — forward is now
+  two-thirds of the epoch, which is where Month 6 aims next.
+- **Tape vs Tensor** (Day 15–16, `examples/bench_tape_vs_tensor.py`):
+  the tape (no per-op closures, fused linear+ReLU) trains the
+  2->8->1 MLP at 0.51–0.58x the Tensor time, and the deeper
+  2->16->16->1 MLP at 0.56–0.66x — the win holds as the graph
+  grows, and both engines reach the same final loss (gap 0.0000).
+  The tape still cannot run TinyGPT (no LayerNorm, softmax,
+  GELU), so this is an MLP result, not a transformer claim.
+- **C core** (Day 3, 13, 14, 16): tiled matmul ~700–1000x the
+  naive Python loop; fused SGD step ~18–24x the Python loop.
+  Both are narrow wins — the step is a tiny slice of an epoch —
+  and are reported as kernel numbers, never as training speedups.
+
 ## What exists on Day 1 (v0.1.0-day1)
 
 - `darklearn.tensor.Tensor` — flat `array('f')` storage, add/sub/mul/div, matmul, relu/tanh/exp/log, sum/mean, reshape, transpose

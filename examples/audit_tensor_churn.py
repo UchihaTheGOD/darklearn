@@ -52,8 +52,9 @@ HERE = Path(__file__).resolve().parent
 
 # Day 13 baseline (2026-11-28, same setup, cProfile counts):
 # Day 14 baseline (2026-11-29, after the _accum ownership fix):
-BASELINE_INIT = 142818
-BASELINE_DETACH = 25377
+# Day 16 baseline (2026-12-01, after shared grads + copy-on-write):
+BASELINE_INIT = 105195
+BASELINE_DETACH = 51
 
 
 def _op_of_bw_frame(frame):
@@ -154,9 +155,9 @@ def main():
     total = counts["init_total"]
     print(f"\none epoch: {elapsed:.2f}s (counters on), "
           f"{total} Tensor.__init__ calls "
-          f"(Day 14 baseline: {BASELINE_INIT})")
+          f"(Day 16 baseline: {BASELINE_INIT})")
     print(f"detach calls: {counts['detach_total']} "
-          f"(Day 14 baseline: {BASELINE_DETACH})")
+          f"(Day 16 baseline: {BASELINE_DETACH})")
     print(f"graph nodes (_new): {sum(op_counts.values())}")
     print(f"\n{'site':>42} {'count':>9} {'share':>7}")
     for site, n in counts.most_common():

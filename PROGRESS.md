@@ -1420,3 +1420,190 @@ tokenizer checkpoints)
    `matmul_t`, tape vs Tensor numbers) so the Month 6 work is
    visible from the front page.
 5. Write Day 16 entry in this file. Keep each slice to its own small commit.
+
+## Day 16 — 2026-12-01 — v0.1.0-day16 (Month 6 — shared grads, C matmul_t grads, tape sub/div/gather)
+
+### Built
+- `_reduce_grad` shared ownership + `_accum` copy-on-write in
+  `darklearn/tensor.py`: same-shape `_reduce_grad` now returns
+  the upstream grad itself instead of a `detach()` copy, and
+  the call sites in `__add__` / `__sub__` / `__mul__` /
+  `__truediv__` pass it to `_accum(..., _shared=True)`. `_accum`
+  remembers the flag in `Tensor._grad_shared`; the *second*
+  accumulation into a node whose stored grad is shared copies
+  the stored grad first, so a later in-place `+=` can never
+  rewrite a grad another node is still reading. The Day 14
+  aliasing rule survives — `c = a + b` then `d = a * 2` still
+  gives `a.grad == 3` while `c.grad` stays 1 — and an
+  intermediate `.grad` read after backward returns the correct
+  value (both pinned by tests). `zero_grad()` clears the flag;
+  `backward()` only clears it when it freshly assigns the root
+  grad (a kept grad might be shared). Broadcast reductions
+  still build a fresh Tensor.
+- C matmul grads for `matmul_t` (`darklearn/_darkcore.c` +
+  `darklearn/darkcore.py`): new `matmul_t_grads(g, a, b, m, k, n)`
+  kernel returning `(G @ B, G.T @ A)` in one call, double
+  accumulation stored as float32 (matches the Python loops to
+  float32 rounding). `matmul_t_grads_c` wrapper + export;
+  `Tensor.matmul_t._bw` uses it when the C core is built (the
+  import mirrors `optim.py`'s `fused_sgd_step` import — no
+  cycle, `darkcore` never imports `tensor`), the Python loops
+  stay as the fallback. `examples/bench_backward.py` gains a
+  matmul_t section that A/Bs C vs Python in one process by
+  toggling `tensor._C_AVAILABLE`.
+- Tape ops gap closed in `darklearn/darkcore.py`: `OP_SUB = 7`,
+  `OP_DIV = 8`, `OP_GATHER = 9`. `CoreTensor.__sub__` /
+  `__rsub__` / `__truediv__` / `__rtruediv__` with pooled
+  backward branches (`g` / `-g` for sub; `g/b` /
+  `-g*a/b**2` for div, expansions shared by both grads);
+  `CoreTensor.gather_rows(indices)` — 2-d row lookup with a
+  scatter-add backward (a row gathered twice gets the summed
+  grad), the tape half of what `nn.Embedding` needs.
+- `examples/bench_tape_vs_tensor.py`: deeper MLP comparison
+  (2 -> 16 -> 16 -> 1, two fused hidden layers) using the real
+  MSE loss on the tape (`(pred - y)`, `sum() / 64`) instead of
+  the Day 15 workarounds. The deeper net diverges at the
+  shallow lr 0.5 (loss 1.41 -> 1.67 on *both* engines — same
+  step, same surface), so the deep run uses lr 0.2, which
+  converges to 0.0001 on both.
+- README "Performance" section (measured numbers only, with
+  the scripts that reproduce them); audit baselines updated to
+  the Day 16 numbers; `__version__` bumped to `0.1.0-day16`.
+- `tests/test_day16.py`: 13 new tests.
+
+### Measured results (2026-12-01, Python 3.12.3, gcc 13.3, local VM)
+- **Audit — after the shared-grad fix:** **105,195**
+  constructions/epoch (was 121,710, **-16,515, -13.6%**),
+  **detach calls 20,451 -> 51** — the `detach:reduce_grad`
+  sites are gone entirely; only the 51 per-epoch root-grad
+  detaches in `backward()` remain. The price of sharing is
+  small: 3,885 copy-on-write copies (`direct:Tensor._accum`)
+  and 8,844 fresh broadcast-reduction Tensors
+  (`direct:Tensor._reduce_grad`, the (m,n)+(n,) row case).
+  Graph nodes unchanged (45,126).
+- **C matmul_t grads** (`bench_backward.py`, forward+backward
+  per call, same-process A/B): (8,16)@(16,16) 0.62 ms vs
+  2.04 ms Python (**3.30x**); (8,16)@(384,16) 17.71 vs 43.70
+  (**2.47x**); (8,64)@(16,64) 2.10 vs 6.90 (**3.28x**). The
+  absolute Python numbers here are higher than Day 15's
+  per-call table (1.08/29.08/4.66 ms) — different harness
+  (this one includes `zero_grad` + the `sum()` node) — so the
+  in-process ratios are the controlled comparison.
+- **Re-profile** (`profile_train_step.py`): full epoch
+  **14.42s** (Day 15: 28.35s, Day 13: 32.58s); data 0.00s
+  (0.0%), forward **9.62s (66.7%**, Day 15: 9.33s),
+  backward + clip + step **4.80s (33.3%**, Day 15: 19.03s).
+  Backward's share fell from 67.1% to 33.3% — the C matmul_t
+  grads plus the shared grads cut backward ~4x, and the
+  bottleneck has moved to forward. cProfile: `matmul_t._bw`
+  is no longer the top sink (was 26.86s own, now ~1.5s
+  cumulative); the top sink is now the `matmul_t` forward
+  itself (13.54s own over 6,030 calls under the profiler).
+- **Tape vs Tensor, deeper MLP** (`bench_tape_vs_tensor.py`,
+  200 full-batch steps, lr 0.2, momentum 0.9): Tensor
+  5.21–5.61 ms/step, tape 2.98–3.72 ms/step — **ratio
+  0.56–0.66x** across runs; both 1.4102 -> 0.0001, final-loss
+  gap **0.0000**, 8 tape records/step. Shallow MLP this run:
+  Tensor 1.28 ms/step, tape 0.66 ms/step, ratio 0.51x (Day 15:
+  0.39x — the Tensor engine narrowed the gap with slices 1–2,
+  so the tape is now ~2x faster there, not ~2.6x). The tape
+  win holds as the graph grows, but it is smaller on the
+  deeper graph, where more of the work is matmul — exactly
+  where the Tensor engine's new C grads help.
+- **Fused SGD re-measured** (`bench_backward.py`): 23.8x /
+  18.1x (Day 13: 17.8–19.3x, Day 14: 20.3–21.6x — same
+  ballpark, run-to-run variation). Tape backward (32,32):
+  2.42 ms vs the 4.83 ms Day 13 baseline (2.00x, same as
+  Day 14's 1.7–2.2x).
+
+### Test results (2026-12-01, Python 3.12.3, local VM)
+- `python3 tests/test_day16.py` — **13/13 PASS**:
+  `test_reduce_grad_shares_no_copy`,
+  `test_shared_grad_copy_on_write`,
+  `test_intermediate_grad_read_after_backward`,
+  `test_shared_grad_gradcheck`, `test_zero_grad_clears_shared_flag`,
+  `test_c_matmul_t_grads_match`,
+  `test_matmul_t_backward_uses_c_grads`,
+  `test_core_sub_div_forward`, `test_core_sub_div_grads`,
+  `test_core_sub_div_gradcheck`, `test_core_sub_div_errors`,
+  `test_core_gather_rows_forward_and_grad`,
+  `test_core_gather_rows_errors`
+- Full suite: **121/121 PASS** (Day 1: 7, Day 2: 7, Day 4: 7,
+  Day 5: 4, Day 6: 7, Day 7: 7, Day 8: 11, Day 9: 8, Day 10: 8,
+  Day 11: 4, Day 12: 9, Day 13: 3, Day 14: 6, Day 15: 12,
+  Day 16: 13, DarkCore: 8)
+- `python3 examples/train_mlp.py` — **loss 0.3624 -> 0.0000** (unchanged)
+- `python3 examples/tiny_gpt.py` — **loss 11.2851 -> 0.0001** (unchanged)
+- `python3 examples/bench_backward.py` — **matmul_t C grads
+  2.5–3.3x; fused SGD 18–24x** (see above)
+- `python3 examples/bench_tape_vs_tensor.py` — **shallow ratio
+  0.51x, deep ratio 0.57x** (see above)
+- `python3 examples/audit_tensor_churn.py` — **105,195
+  constructions, 51 detach calls** (was 121,710 / 20,451)
+- `python3 examples/profile_train_step.py` — **epoch 14.42s,
+  backward 33.3%** (was 28.35s / 67.1%)
+
+### Honest notes
+- The epoch halved (28.35s -> 14.42s) but do not quote that as
+  "the Day 16 speedup" without the split: forward is unchanged
+  (9.33s -> 9.62s, within noise) and all of the win is backward
+  (19.03s -> 4.80s). The remaining cost is now the `matmul_t`
+  forward loops — that is Day 17's target, not more backward work.
+- The tape-vs-Tensor ratios moved between runs today (shallow
+  0.51x–0.58x, deep 0.56x–0.66x) on this shared VM; the ranges
+  are reported, not a single cherry-picked run. The tape is
+  still faster on both graphs, and both engines agree on the
+  final loss to 0.0000 in every run.
+- The deeper net diverging at lr 0.5 on *both* engines is the
+  strongest agreement check in the file: identical first loss,
+  identical diverged loss (1.6697), identical converged loss
+  at lr 0.2 (0.0001). The lr change is a property of the loss
+  surface, not of either engine.
+- The CoW copies (3,885/epoch) are the cost of sharing: every
+  fan-out parent's second accumulation pays one Tensor copy.
+  That is still a large net win (16,515 fewer constructions),
+  but if a future graph fans out far more heavily, the copy
+  count is the number to watch.
+
+### Bugs fixed during Day 16
+1. Test bug: `test_shared_grad_gradcheck` passed a plain list
+   to `gradcheck` (it takes a Tensor) — same fix as Day 15's
+   gradcheck tests, pass a Tensor.
+2. Test bug: my first `matmul_t` gradcheck passed a 2-d tensor
+   to `gradcheck` (1-d only) — reshaped to (1, 3) inside the
+   checked function, same fix as Days 14/15.
+3. Example bug: the deeper-MLP comparison first used lr 0.5
+   and the loss rose (1.41 -> 1.67) on both engines — the lr
+   was wrong for the deeper net, not the engines. Added a
+   separate `DEEP_LR = 0.2`, which converges to 0.0001.
+4. Edit slip (caught before building): an edit to
+   `_darkcore.c` dropped the opening brace of
+   `darkcore_matmul_grads` — restored immediately and the C
+   core rebuilt cleanly.
+5. Test-file slip (caught before running): an edit replaced
+   the `_matmul_t_grads_py` helper's def line with a duplicate
+   test name — restored the helper before running the suite.
+
+### Push notes
+- Push (4/6) was interrupted by a service restart mid-call;
+  the head stayed at Day 16 slice 3's `ef635666`, so the push
+  had not landed and was safely retried — it then succeeded as
+  `33c948ef` (same pattern as Days 6/12/14/15).
+
+### Day 17 — next tasks (Month 6 — optimise, profile-guided)
+1. Forward is now two-thirds of the epoch: `matmul_t` forward
+   (13.5s own under the profiler over 6,030 calls) is the top
+   sink — try a C `matmul_t` forward (reuse the tiled C matmul
+   with the transposed operand read row-major) + benchmark vs
+   today's forward time.
+2. `Tensor._flatten` / `__init__` audit: 93,588 `_flatten`
+   calls per epoch (2.9s own under the profiler) — audit where
+   the list-to-`array('f')` conversions come from and cut the
+   obvious ones (e.g. ops that already hold flat lists).
+3. Tape: add `LayerNorm`-shaped ops or `softmax` to CoreTensor
+   so the tape can run a TransformerBlock — then re-run the
+   tape-vs-Tensor comparison on TinyGPT and report honestly
+   whether the tape win survives the full transformer.
+4. `Embedding` on the tape via `gather_rows` (Day 16): a tiny
+   tape embedding + linear head training test.
+5. Write Day 17 entry in this file. Keep each slice to its own small commit.

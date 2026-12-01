@@ -30,7 +30,7 @@ from .darkcore import (Tape, CoreTensor, BufferPool, matmul_tiled,
                        fused_sgd_step, fused_sgd_step_py,
                        fused_sgd_step_c, C_AVAILABLE, c_available)
 
-__version__ = "0.1.0-day15"
+__version__ = "0.1.0-day16"
 
 __all__ = [
     "__version__",
