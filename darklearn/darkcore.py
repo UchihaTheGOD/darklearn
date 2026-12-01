@@ -58,9 +58,11 @@ OP_SUM = 5
 OP_FUSED_LINEAR_RELU = 6
 OP_SUB = 7
 OP_DIV = 8
+OP_GATHER = 9
 
 OP_NAMES = {0: "none", 1: "add", 2: "mul", 3: "matmul", 4: "relu",
-            5: "sum", 6: "fused_linear_relu", 7: "sub", 8: "div"}
+            5: "sum", 6: "fused_linear_relu", 7: "sub", 8: "div",
+            9: "gather"}
 
 DEFAULT_BLOCK = 32
 
@@ -658,6 +660,22 @@ class Tape:
                         buf[i] = gv
                     self._accum(ins[0], buf)
                     pool.release(buf)
+            elif op == OP_GATHER:
+                v = values[ins[0]]
+                if v.requires_grad:
+                    rows, cols = v.shape
+                    idxs = saved  # tuple of row indices
+                    # Scatter-add: a row used twice gets the sum of
+                    # both grads (what an Embedding lookup needs).
+                    # Zeroed pool buffer — rows are summed into it.
+                    buf = pool.acquire(v.numel)
+                    for r, i in enumerate(idxs):
+                        base = r * cols
+                        tgt = i * cols
+                        for c in range(cols):
+                            buf[tgt + c] += g[base + c]
+                    self._accum(ins[0], buf)
+                    pool.release(buf)
             elif op == OP_FUSED_LINEAR_RELU:
                 x, w, b = values[ins[0]], values[ins[1]], values[ins[2]]
                 batch, in_f = x.shape
@@ -858,6 +876,34 @@ class CoreTensor:
             return CoreTensor(out, (m, n))
         return tape._new(out, (m, n), OP_MATMUL, (self, other), None)
 
+    def gather_rows(self, indices):
+        """Gather rows by index: ``out[i] = self[indices[i]]``.
+
+        Only 2-d. ``indices`` is a list of ints in ``[0, rows)``.
+        Backward scatter-adds into the parent rows, so a row used
+        twice gets the sum of both grads — the tape half of what
+        ``nn.Embedding`` needs (Day 16: the tape could not run an
+        embedding lookup before this).
+        """
+        if len(self.shape) != 2:
+            raise ValueError("gather_rows only supports 2-d CoreTensors")
+        rows, cols = self.shape
+        idxs = [int(i) for i in indices]
+        for i in idxs:
+            if not 0 <= i < rows:
+                raise IndexError(f"gather_rows index {i} out of range "
+                                 f"for {rows} rows")
+        out = array("f", bytes(4 * len(idxs) * cols))
+        for r, i in enumerate(idxs):
+            start = i * cols
+            for c in range(cols):
+                out[r * cols + c] = self._data[start + c]
+        if self._tape is None:
+            return CoreTensor(out, (len(idxs), cols))
+        self._tape._register(self)
+        return self._tape._new(out, (len(idxs), cols), OP_GATHER,
+                               (self,), tuple(idxs))
+
     def relu(self):
         out = array("f", bytes(4 * self.numel))
         mask = bytearray(self.numel)
@@ -1003,7 +1049,8 @@ def fused_sgd_step(params, grads, lr: float, momentum: float = 0.0,
 
 __all__ = [
     "OP_NONE", "OP_ADD", "OP_MUL", "OP_MATMUL", "OP_RELU", "OP_SUM",
-    "OP_FUSED_LINEAR_RELU", "OP_SUB", "OP_DIV", "OP_NAMES", "DEFAULT_BLOCK",
+    "OP_FUSED_LINEAR_RELU", "OP_SUB", "OP_DIV", "OP_GATHER", "OP_NAMES",
+    "DEFAULT_BLOCK",
     "C_AVAILABLE", "c_available",
     "BufferPool", "Tape", "CoreTensor",
     "matmul_tiled", "matmul_tiled_into", "matmul_rows", "matmul_rows_into",

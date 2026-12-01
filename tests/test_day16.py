@@ -259,6 +259,42 @@ def test_core_sub_div_errors():
         raise AssertionError("shape mismatch must raise ValueError")
 
 
+# -- CoreTensor gather_rows ----------------------------------------------------
+
+def test_core_gather_rows_forward_and_grad():
+    from darklearn.darkcore import CoreTensor, Tape
+    tape = Tape()
+    w = tape.leaf([1.0, 2.0, 3.0, 4.0, 5.0, 6.0], shape=(3, 2))
+    out = w.gather_rows([2, 0, 2])
+    _close_2d(out.tolist(), [[5.0, 6.0], [1.0, 2.0], [5.0, 6.0]])
+    out.sum().backward()
+    # Row 2 was gathered twice: its grad is 2 + 2; rows 0 and 1 get 1.
+    _close(list(w.grad), [1.0, 1.0, 0.0, 0.0, 2.0, 2.0])
+    # No tape: plain values still gather.
+    x = CoreTensor([1.0, 2.0, 3.0, 4.0], shape=(2, 2))
+    _close_2d(x.gather_rows([1, 1]).tolist(), [[3.0, 4.0], [3.0, 4.0]])
+
+
+def test_core_gather_rows_errors():
+    from darklearn.darkcore import CoreTensor, Tape
+    tape = Tape()
+    w = tape.leaf([1.0, 2.0, 3.0, 4.0], shape=(2, 2))
+    for bad in ([2], [-1], [0, 5]):
+        try:
+            w.gather_rows(bad).tolist()
+        except IndexError:
+            pass
+        else:
+            raise AssertionError(f"gather_rows({bad}) must raise IndexError")
+    v = tape.leaf([1.0, 2.0, 3.0])
+    try:
+        v.gather_rows([0]).tolist()
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("gather_rows on 1-d must raise ValueError")
+
+
 if __name__ == "__main__":
     for name, fn in sorted(list(globals().items())):
         if name.startswith("test_") and callable(fn):
