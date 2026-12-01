@@ -97,6 +97,68 @@ def test_zero_grad_clears_shared_flag():
     _close(a.grad.tolist(), [1.0, 1.0])
 
 
+# -- C matmul grads for matmul_t ------------------------------------------------
+
+def _matmul_t_grads_py(g, a, b, m, k, n):
+    """Reference Python grads for C = A @ B.T (same loops as _bw)."""
+    ga = [0.0] * (m * k)
+    for i in range(m):
+        for k2 in range(k):
+            ga[i * k + k2] = sum(g[i * n + j] * b[j * k + k2]
+                                 for j in range(n))
+    gb = [0.0] * (n * k)
+    for j in range(n):
+        for k2 in range(k):
+            gb[j * k + k2] = sum(g[i * n + j] * a[i * k + k2]
+                                 for i in range(m))
+    return ga, gb
+
+
+def test_c_matmul_t_grads_match():
+    from darklearn import C_AVAILABLE, matmul_t_grads_c
+    if not C_AVAILABLE:
+        print("SKIP test_c_matmul_t_grads_match (C core not built)")
+        return
+    import random
+    rng = random.Random(16)
+    for (m, k, n) in [(1, 1, 1), (2, 3, 4), (8, 16, 16), (8, 16, 384),
+                      (5, 7, 3)]:
+        g = [rng.uniform(-1, 1) for _ in range(m * n)]
+        a = [rng.uniform(-1, 1) for _ in range(m * k)]
+        b = [rng.uniform(-1, 1) for _ in range(n * k)]
+        from array import array
+        ga_c, gb_c = matmul_t_grads_c(array("f", g), array("f", a),
+                                      array("f", b), m, k, n)
+        ga_p, gb_p = _matmul_t_grads_py(g, a, b, m, k, n)
+        _close(list(ga_c), ga_p, tol=1e-5)
+        _close(list(gb_c), gb_p, tol=1e-5)
+
+
+def test_matmul_t_backward_uses_c_grads():
+    # Same grads through the public op whether the C path or the
+    # Python fallback runs: compare against the reference loops and
+    # against gradcheck (which exercises _bw end to end).
+    from darklearn import C_AVAILABLE
+    import random
+    rng = random.Random(16)
+    a = Tensor([[rng.uniform(-1, 1) for _ in range(4)] for _ in range(3)],
+               requires_grad=True)
+    b = Tensor([[rng.uniform(-1, 1) for _ in range(4)] for _ in range(5)],
+               requires_grad=True)
+    out = a.matmul_t(b)
+    out.sum().backward()
+    g = [1.0] * (3 * 5)
+    ga_p, gb_p = _matmul_t_grads_py(g, list(a._data), list(b._data),
+                                    3, 4, 5)
+    _close(list(a.grad._data), ga_p, tol=1e-5)
+    _close(list(b.grad._data), gb_p, tol=1e-5)
+    assert gradcheck(lambda t: t.reshape((1, 3)).matmul_t(
+        Tensor([[0.5, -1.0, 2.0], [1.0, 0.0, -0.5]])).sum(),
+        Tensor([1.0, 2.0, 3.0], requires_grad=True))
+    print(f"(C path {'on' if C_AVAILABLE else 'off'} for "
+          f"test_matmul_t_backward_uses_c_grads)")
+
+
 if __name__ == "__main__":
     for name, fn in sorted(list(globals().items())):
         if name.startswith("test_") and callable(fn):

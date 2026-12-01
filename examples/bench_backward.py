@@ -13,6 +13,12 @@ before/after numbers are comparable:
   at (32,32)@(32,32).
 - ``fused_sgd_step`` over a small model's params (Python loop, and
   the C core once Day 13 wires it in).
+- ``Tensor.matmul_t`` forward+backward (Day 16): the C grad path
+  (``matmul_t_grads``: G @ B and G.T @ A in one call) vs the Python
+  loops, A/B'd in one process by toggling ``tensor._C_AVAILABLE``.
+  Day 15 per-call numbers (forward+backward, same shapes):
+  (8,16)@(16,16) 1.08 ms, (8,16)@(384,16) 29.08 ms,
+  (8,64)@(16,64) 4.66 ms.
 
     python3 examples/bench_backward.py
 
@@ -29,10 +35,23 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from darklearn import Tensor
 from darklearn import darkcore as dc
+from darklearn import tensor as tensor_mod
 from darklearn.darkcore import Tape
 
 # Baseline (pre-pooling, 2026-11-28, this VM):
 BASELINE_BACKWARD = {(8, 16, 8): 0.45, (32, 32, 32): 4.83}
+
+
+def _time_matmul_t(m, k, n, reps):
+    """Forward + backward of ``a.matmul_t(b)`` summed, ms per call."""
+    a = Tensor.randn((m, k), seed=0, requires_grad=True)
+    b = Tensor.randn((n, k), seed=1, requires_grad=True)
+    t0 = time.perf_counter()
+    for _ in range(reps):
+        a.zero_grad()
+        b.zero_grad()
+        a.matmul_t(b).sum().backward()
+    return (time.perf_counter() - t0) / reps * 1000.0
 
 
 def _time_backward(m, k, n, reps):
@@ -86,6 +105,26 @@ def main():
                                    use_c=True)
             print(f"  momentum={momentum} wd={wd}: {ms_c:.3f} ms/step "
                   f"(C)  {ms / ms_c:.1f}x")
+
+    # matmul_t forward+backward: C grads vs the Python loops, same
+    # process, same shapes as Day 15's per-call table.
+    print("\nmatmul_t forward+backward (ms/call, C grads vs Python loops):")
+    print(f"  {'shape':>18} {'C':>9} {'Python':>9} {'speedup':>8}")
+    for (m, k, n), reps in [((8, 16, 16), 50), ((8, 16, 384), 20),
+                            ((8, 64, 16), 20)]:
+        if not dc.C_AVAILABLE:
+            print("  C core not built — Python numbers only")
+            ms_py = _time_matmul_t(m, k, n, reps)
+            print(f"  ({m},{k})@({n},{k}).T: {ms_py:>9.2f} (Python only)")
+            continue
+        ms_c = _time_matmul_t(m, k, n, reps)
+        tensor_mod._C_AVAILABLE = False  # force the Python loops
+        try:
+            ms_py = _time_matmul_t(m, k, n, reps)
+        finally:
+            tensor_mod._C_AVAILABLE = True
+        print(f"  ({m},{k})@({n},{k}).T: {ms_c:>9.2f} {ms_py:>9.2f} "
+              f"{ms_py / ms_c:>7.2f}x")
     print("OK — backward benchmark complete.")
 
 

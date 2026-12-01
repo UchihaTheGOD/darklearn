@@ -15,6 +15,18 @@ import random
 from array import array
 from typing import Iterable, Sequence, Union
 
+# The C matmul_t grads (Day 16): one C call for both grads of
+# ``self @ other.T``. Imported like ``optim.py`` imports
+# ``fused_sgd_step`` — ``darkcore`` does not import ``tensor``, so
+# there is no cycle; if the C core is not built the Python loops in
+# ``matmul_t._bw`` stay the path.
+try:
+    from .darkcore import C_AVAILABLE as _C_AVAILABLE
+    from .darkcore import matmul_t_grads_c as _matmul_t_grads_c
+except Exception:  # pragma: no cover - C core missing / old build
+    _C_AVAILABLE = False
+    _matmul_t_grads_c = None
+
 Number = Union[int, float]
 
 
@@ -551,6 +563,19 @@ class Tensor:
             if out.grad is None:
                 return
             g = out.grad  # (m, n)
+            if _C_AVAILABLE and (self.requires_grad or other.requires_grad):
+                # Day 16: one C call for both grads (grad_A = G @ B,
+                # grad_B = G.T @ A), double accumulation stored as
+                # float32 — matches the Python loops below to float32
+                # rounding. The loops stay as the fallback when the
+                # C core is not built.
+                ga_raw, gb_raw = _matmul_t_grads_c(
+                    g._data, self._data, other._data, m, k1, n)
+                if self.requires_grad:
+                    self._accum(Tensor(ga_raw, shape=self.shape))
+                if other.requires_grad:
+                    other._accum(Tensor(gb_raw, shape=other.shape))
+                return
             if self.requires_grad:
                 # grad_A = G @ B  (m, n) @ (n, k) -> (m, k)
                 ga = [0.0] * (m * k1)
