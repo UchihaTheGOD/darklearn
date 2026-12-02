@@ -88,6 +88,62 @@ def test_matmul_t_forward_uses_c():
           f"test_matmul_t_forward_uses_c)")
 
 
+# -- Tensor.__init__ fast path (Day 17 _flatten audit) --------------------
+
+def test_init_fast_path_flat_list():
+    from array import array
+    # Flat list: values + shape, int elements convert to float32.
+    t = Tensor([1, 2.5, -3])
+    assert t.shape == (3,)
+    _close(t.tolist(), [1.0, 2.5, -3.0])
+    t2 = Tensor([1.0, 2.0, 3.0, 4.0], shape=(2, 2))
+    assert t2.shape == (2, 2)
+    _close_2d(t2.tolist(), [[1.0, 2.0], [3.0, 4.0]])
+    # Empty list keeps its (0,) shape.
+    assert Tensor([]).shape == (0,)
+    # Nested lists still go through _flatten (shape inferred).
+    t3 = Tensor([[1.0, 2.0], [3.0, 4.0]])
+    assert t3.shape == (2, 2)
+    _close_2d(t3.tolist(), [[1.0, 2.0], [3.0, 4.0]])
+    # Tuple input still works (via _flatten, not the list fast path).
+    assert Tensor((1.0, 2.0)).shape == (2,)
+    # Scalar still works.
+    assert Tensor(5.0).shape == ()
+    # A numeric string still converts (old _flatten behaviour,
+    # via the TypeError fallback, not the array constructor).
+    assert Tensor(["1.5"]).tolist() == [1.5]
+    # array('f') input is copied, not aliased.
+    src = array("f", [1.0, 2.0])
+    t4 = Tensor(src)
+    src[0] = 99.0
+    _close(t4.tolist(), [1.0, 2.0])
+    # Tensor input is copied, not aliased.
+    t5 = Tensor(t4)
+    t4._data[0] = 99.0
+    _close(t5.tolist(), [1.0, 2.0])
+    # Shape mismatches still raise.
+    try:
+        Tensor([1.0, 2.0], shape=(3,))
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("shape mismatch must raise ValueError")
+    try:
+        Tensor([[1.0, 2.0]], shape=(3,))
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("nested shape mismatch must raise ValueError")
+
+
+def test_init_fast_path_gradcheck():
+    # Ops built from flat lists (the fast path's inputs) still
+    # differentiate exactly — matmul_t + add + sum end to end.
+    assert gradcheck(lambda t: (t.reshape((1, 3)).matmul_t(
+        Tensor([[0.5, -1.0, 2.0], [1.0, 0.0, -0.5]])) + 1.0).sum(),
+        Tensor([1.0, 2.0, 3.0], requires_grad=True))
+
+
 if __name__ == "__main__":
     for name, fn in sorted(list(globals().items())):
         if name.startswith("test_") and callable(fn):

@@ -23,6 +23,12 @@ from, so the fix that follows removes real churn instead of guessing:
   ``scaled_dot_product_attention``, ...), skipping the ``Tensor.T``
   property frame. The fix is a transpose-free matmul at the
   call site, so the site is what matters.
+- ``_flatten`` calls (Day 17) — counted separately (top-level from
+  ``Tensor.__init__`` vs recursive for nested lists). The Day 17
+  baseline is 93,588 calls/epoch (93,135 top-level), 2.7s under
+  the profiler — the fix is a fast path in ``__init__`` that sends
+  flat lists / ``array('f')`` straight to the array constructor,
+  which converts in C instead of a Python list comp.
 
 Counts are collected by wrapping ``Tensor.__init__`` / ``Tensor._new``
 with counters (frame inspection only labels the site; the counts are
@@ -53,8 +59,10 @@ HERE = Path(__file__).resolve().parent
 # Day 13 baseline (2026-11-28, same setup, cProfile counts):
 # Day 14 baseline (2026-11-29, after the _accum ownership fix):
 # Day 16 baseline (2026-12-01, after shared grads + copy-on-write):
+# Day 17 baseline (2026-12-02, before the __init__ fast path):
 BASELINE_INIT = 105195
 BASELINE_DETACH = 51
+BASELINE_FLATTEN = 93588
 
 
 def _op_of_bw_frame(frame):
@@ -91,9 +99,24 @@ def main():
 
     counts: Counter = Counter()
     op_counts: Counter = Counter()
+    flat_counts: Counter = Counter()
     orig_init = Tensor.__init__
     orig_new = Tensor._new
     orig_detach = Tensor.detach
+    import darklearn.tensor as tensor_mod
+    orig_flatten = tensor_mod._flatten
+
+    def counted_flatten(data):
+        # Day 17: top-level calls are the ones ``__init__`` makes for
+        # a list input; recursive calls are ``_flatten`` on a nested
+        # row. The fast path removes the top-level flat-list calls.
+        flat_counts["total"] += 1
+        f = sys._getframe(1)
+        if f.f_code.co_qualname != "_flatten":
+            flat_counts["top:" + f.f_code.co_qualname] += 1
+        return orig_flatten(data)
+
+    tensor_mod._flatten = counted_flatten
 
     def counted_init(self, *args, **kwargs):
         counts["init_total"] += 1
@@ -151,6 +174,7 @@ def main():
 
     Tensor.__init__ = orig_init
     Tensor._new = orig_new
+    tensor_mod._flatten = orig_flatten
 
     total = counts["init_total"]
     print(f"\none epoch: {elapsed:.2f}s (counters on), "
@@ -158,6 +182,10 @@ def main():
           f"(Day 16 baseline: {BASELINE_INIT})")
     print(f"detach calls: {counts['detach_total']} "
           f"(Day 16 baseline: {BASELINE_DETACH})")
+    print(f"_flatten calls: {flat_counts['total']} "
+          f"(Day 17 baseline: {BASELINE_FLATTEN}, "
+          f"top-level from __init__: "
+          f"{flat_counts['top:Tensor.__init__']})")
     print(f"graph nodes (_new): {sum(op_counts.values())}")
     print(f"\n{'site':>42} {'count':>9} {'share':>7}")
     for site, n in counts.most_common():
