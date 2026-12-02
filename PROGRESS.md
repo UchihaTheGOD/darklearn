@@ -1607,3 +1607,198 @@ tokenizer checkpoints)
 4. `Embedding` on the tape via `gather_rows` (Day 16): a tiny
    tape embedding + linear head training test.
 5. Write Day 17 entry in this file. Keep each slice to its own small commit.
+
+## Day 17 — 2026-12-02 — v0.1.0-day17 (Month 6 — C matmul_t forward, __init__ fast path, tape runs a TransformerBlock — and loses)
+
+### Built
+- C `matmul_t` forward (`darklearn/_darkcore.c` +
+  `darklearn/darkcore.py`): new `matmul_t(a, b, m, k, n)` kernel
+  returning `A @ B.T` bytes — `a` is (m, k), `b` is (n, k), no
+  transposed copy built, double accumulation in k order (the same
+  order as the Python loops in `Tensor.matmul_t`, so results
+  match to float32 rounding). `matmul_t_c` wrapper + export;
+  `Tensor.matmul_t` forward uses it when the C core is built (the
+  Python triple loop stays as the fallback). `matmul_t_c`
+  exported from `darklearn`.
+- `Tensor.__init__` fast path (`darklearn/tensor.py`): flat
+  lists and `array('f')` inputs go straight to the array
+  constructor, which converts to float32 in C — skipping
+  `_flatten`'s Python list comp. Nested lists raise TypeError
+  from the constructor and fall back to `_flatten` (which also
+  keeps the old behaviour for non-numeric elements, e.g. the
+  string "1.5" still converts via `float()`); `Tensor` /
+  `array` inputs are copied in C instead of via `list(...)` +
+  a float loop. Shape-mismatch errors unchanged.
+- `_flatten` labels in `examples/audit_tensor_churn.py`: top-level
+  calls from `Tensor.__init__` vs recursive calls for nested
+  rows, with a Day 17 baseline (93,588 total, 93,135 top-level).
+- Tape ops in `darklearn/darkcore.py`: OP_SOFTMAX = 10,
+  OP_LAYERNORM = 11, OP_TANH = 12, OP_TRANSPOSE = 13.
+  `CoreTensor.softmax(dim=-1)` (slices ride in `saved`, grads
+  read the live output values — same formula as
+  `Tensor.softmax`), `layer_norm(eps=1e-5)` (saved x_hat +
+  inv_std + slices, same formula as `Tensor.layer_norm`),
+  `tanh()` (grad `g * (1 - out**2)` from the live output — what
+  GELU is composed from), `transpose()` + `T` property (grad is
+  the transpose of the grad). All four backward branches use
+  pooled scratch, released after `_accum`.
+- `examples/bench_tape_transformer.py`: the same 1-block TinyGPT
+  (d_model 16, seq 8, single head, plain layer_norm, exact GELU,
+  no Q/K/V biases) built from raw ops on both engines, same
+  seeded weights (tape leaves store the transposed (in, out)
+  layout so projections are plain `@`; the one real transpose
+  is `k.transpose()` for the scores), same 8-token window, same
+  fused SGD step (lr 0.05, momentum 0.9), same MSE loss vs
+  one-hot next-token targets, 30 steps. Includes a tape causal
+  check (row 0 unchanged when token 7 changes).
+- `examples/bench_backward.py`: forward-only `matmul_t` A/B
+  section (C vs Python loops, same-process toggle).
+- README "Performance" section updated to the Day 17 numbers
+  (including the reversed tape verdict — see Honest notes).
+  Audit baselines updated; `__version__` bumped to `0.1.0-day17`.
+- `tests/test_day17.py`: 11 new tests.
+
+### Measured results (2026-12-02, Python 3.12.3, gcc 13.3, local VM)
+- **C matmul_t forward** (`bench_backward.py`, forward only,
+  same-process A/B): (8,16)@(16,16) 0.02 ms vs 0.30 ms Python
+  (**17.7x**); (8,16)@(384,16) 0.34 vs 8.90 (**25.9x**);
+  (8,64)@(16,64) 0.02 vs 1.42 (**61.9x**). Forward+backward per
+  call is now 11.75x / 24.11x / 24.63x (Day 16: 2.5–3.3x for the
+  grads alone — the forward was the bigger half).
+- **Audit — after the `__init__` fast path:** **504**
+  `_flatten` calls/epoch (was 93,588; only 51 top-level from
+  `__init__`, the genuinely nested-list constructions);
+  constructions unchanged at 105,195, detach 51, graph nodes
+  45,126 — the count never changed, only the per-call cost did.
+- **Re-profile** (`profile_train_step.py`): full epoch
+  **6.57s** (Day 16: 14.42s, Day 15: 28.35s, Day 13: 32.58s);
+  data 0.00s (0.0%), forward **2.42s (36.8%**, Day 16: 9.62s),
+  backward + clip + step **4.15s (63.2%**, Day 16: 4.80s).
+  The C forward alone took the epoch 14.42s -> 8.05s (forward
+  9.62s -> 2.70s); the fast path took it 8.05s -> 6.57s.
+  `_flatten` is gone from the cProfile top 18. Backward is
+  two-thirds of the epoch again — the next target, not forward.
+- **Tape vs Tensor, 1-block TinyGPT**
+  (`bench_tape_transformer.py`, 30 steps, seq 8, d_model 16):
+  Tensor 6.77–6.80 ms/step, tape 10.23–11.24 ms/step — **ratio
+  1.50–1.66x, the tape is SLOWER**; both 10.3822 -> 0.1136,
+  final-loss gap **0.0000**, 36 tape records/step. The tape
+  causal check passes (row 0 bit-identical when token 7 changes).
+- **MLP re-run** (`bench_tape_vs_tensor.py`, same file, same
+  seeds): shallow Tensor 0.42 ms/step, tape 0.52 ms/step,
+  ratio **1.22x** (Day 16: 0.51x); deep Tensor 1.24 ms/step,
+  tape 3.00 ms/step, ratio **2.41x** (Day 16: 0.56–0.66x).
+  The Tensor engine is 3–4x faster on these graphs than on
+  Day 16 (shallow 1.28 -> 0.42 ms/step, deep 5.21–5.61 ->
+  1.24 ms/step) while the tape barely moved (shallow 0.66 ->
+  0.52, deep 2.98–3.72 -> 3.00) — the C `matmul_t` forward +
+  the `__init__` fast path are what moved it.
+- **Tape backward re-measured** (`bench_backward.py`): (32,32)
+  1.44 ms vs the 4.83 ms Day 13 baseline (**3.36x**, Day 16:
+  2.00x) — the tape backward itself did not change this day,
+  so that move is shared-VM variation, not a Day 17 win; the
+  (8,16) number is 0.23 ms (1.97x), in line with Day 16.
+  Fused SGD re-measured at 18.1x / 20.7x (same ballpark).
+
+### Test results (2026-12-02, Python 3.12.3, local VM)
+- `python3 tests/test_day17.py` — **11/11 PASS**:
+  `test_c_matmul_t_forward_matches`,
+  `test_matmul_t_forward_uses_c`,
+  `test_init_fast_path_flat_list`,
+  `test_init_fast_path_gradcheck`,
+  `test_core_softmax_forward_and_grad`,
+  `test_core_softmax_dim0_and_errors`,
+  `test_core_layernorm_forward_and_grad`,
+  `test_core_tanh_forward_and_grad`, `test_core_gelu_composed`,
+  `test_core_transpose_forward_and_grad`,
+  `test_tape_embedding_trains`
+- Full suite: **132/132 PASS** (Day 1: 7, Day 2: 7, Day 4: 7,
+  Day 5: 4, Day 6: 7, Day 7: 7, Day 8: 11, Day 9: 8, Day 10: 8,
+  Day 11: 4, Day 12: 9, Day 13: 3, Day 14: 6, Day 15: 12,
+  Day 16: 13, Day 17: 11, DarkCore: 8)
+- `python3 examples/train_mlp.py` — **loss 0.3624 -> 0.0000** (unchanged)
+- `python3 examples/tiny_gpt.py` — **loss 11.2851 -> 0.0001** (unchanged)
+- `python3 examples/generate_text.py` — **greedy reproduces the
+  sentence** (unchanged)
+- `python3 examples/train_tiny_lm.py` — **train 10.1170 -> 0.8683,
+  val perplexity 1.00** (unchanged)
+- `python3 examples/bench_backward.py` — **matmul_t forward C
+  17.7–61.9x; fwd+bwd 11.8–24.6x** (see above)
+- `python3 examples/bench_tape_transformer.py` — **tape 1.50–1.66x
+  slower on the 1-block TinyGPT, gap 0.0000** (see above)
+- `python3 examples/bench_tape_vs_tensor.py` — **shallow 1.22x,
+  deep 2.41x — both flipped from Day 16** (see above)
+- `python3 examples/audit_tensor_churn.py` — **504 `_flatten`
+  calls** (was 93,588)
+- `python3 examples/profile_train_step.py` — **epoch 6.57s,
+  forward 36.8%, backward 63.2%** (see above)
+
+### Honest notes
+- **The tape's win is gone, and that is the day's main finding.**
+  Days 15–16 reported the tape ~2x faster than the Tensor engine
+  on MLPs and framed it as an engine advantage (no closures, no
+  per-op constructions, fused ops). Day 17's Tensor-engine work
+  — the C `matmul_t` forward and the `__init__` fast path — made
+  the Tensor engine 3–4x faster on the same graphs while the tape
+  barely moved, and the tape is now slower everywhere measured:
+  1.50–1.66x on the transformer, 1.22x shallow MLP, 2.41x deep
+  MLP. The tape's win was a win over a slow Tensor engine, not
+  over the engine as it stands now. What the tape still pays per
+  step: a fresh Tape + fresh leaves (CoreTensor `__init__` still
+  runs the old `_flatten` list comp — the Day 17 fast path only
+  touched `Tensor`), 36 records each with its own Python backward
+  branch, and a GELU composed of ~8 records. That is the Day 18
+  lead, not a reason to hide the reversal — the README and both
+  bench files now carry the flipped numbers.
+- The epoch halved again (14.42s -> 6.57s) but do not quote it as
+  one speedup: the C forward took it to 8.05s and the fast path
+  to 6.57s, measured in separate profile runs. Forward is now
+  2.42s of the epoch; backward (4.15s, 63.2%) is the next target.
+- The tape-transformer parity is exact, not approximate: first
+  loss 10.3822 on both engines, final loss 0.1136 on both, gap
+  0.0000 across two runs. The tape block is a faithful copy of
+  the Tensor block — same weights (transposed layout), same
+  mask, same GELU — so the 1.5x is a speed difference, not a
+  maths difference.
+- Tape backward's (32,32) number moved 2.42 ms (Day 16) -> 1.44 ms
+  with no tape change this day: shared-VM variation. The ranges
+  are reported, not a single cherry-picked run, and the number is
+  not claimed as a Day 17 improvement.
+
+### Bugs fixed during Day 17
+1. C bug: `darkcore_matmul_t` parsed its args with `"OOOnnn"`
+   (6 args) but takes 5 (a, b, m, k, n) — `TypeError: function
+   takes exactly 6 arguments`. Fixed to `"OOnnn"`; the C core
+   rebuilt cleanly and the forward matches the Python loops to
+   1e-7.
+2. Test bug: a dead loop in `test_init_fast_path_flat_list`
+   constructed the shape-mismatch Tensors before the `try`
+   blocks that were meant to catch them — removed the loop.
+3. Example bug (caught before running): `train_tape` called
+   `logits.narrow(...)` but CoreTensor has no `narrow` — the
+   first 7 rows are now taken with `gather_rows`.
+
+### Push notes
+- Push (3/7) took ~5.7 min to return (the call itself was slow);
+  the commit landed on the first attempt — no retry, no duplicate.
+- Push (6/7) took ~41 min to return; same story, landed first
+  try as `91e3a1ef`. The slow pushes are the connector, not the
+  code — each was verified by its returned SHA.
+
+### Day 18 — next tasks (Month 6 — optimise, profile-guided)
+1. Fast-path `CoreTensor.__init__` the same way as `Tensor`
+   (darkcore's own `_flatten` still runs a Python list comp per
+   leaf — the tape rebuilds ~11 leaves per step, so this is the
+   tape's cheapest win) + re-run both tape-vs-Tensor benches.
+2. Backward is 63.2% of the epoch again: profile the backward
+   phase alone (which `_bw` closures / `_accum` / `_reduce_grad`
+   calls dominate now that `matmul_t._bw` is C) and pick the top
+   remaining sink — candidates: the `sum()`-node grad build,
+   the (m,n)+(n,) broadcast-reduction Tensors (8,844/epoch).
+3. Tape: measure where the 36-record block's 10–11 ms/step goes
+   (per-op backward branches vs Tape/leaf construction vs the
+   composed GELU's ~8 records) before optimising it.
+4. Consider a fused tape GELU record (one op instead of ~8
+   composed records) if the profile in (3) says the GELU
+   composition is a real slice.
+5. Write Day 18 entry in this file. Keep each slice to its own small commit.

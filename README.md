@@ -96,18 +96,36 @@ in-process A/B numbers are the controlled ones.
   20,451 -> 51 (only the per-epoch root grads remain).
 - **C matmul grads** (Day 14 tape, Day 16 `matmul_t`): one C call
   for both grads of a matmul backward. `matmul_t` forward+backward
-  per call: 2.5–3.3x vs the Python loops (same process A/B).
+  per call: 2.5–3.3x vs the Python loops on Day 16; with the Day 17
+  C forward added, **11.8–24.6x** (same process A/B).
+- **C `matmul_t` forward** (Day 17): `A @ B.T` in C, double
+  accumulation in k order, no transposed copy. Forward only:
+  17.7x at (8,16)@(16,16), 25.9x at (8,16)@(384,16), 61.9x at
+  (8,64)@(16,64) vs the Python triple loop.
+- **`Tensor.__init__` fast path** (Day 17): flat lists and
+  `array('f')` go straight to the array constructor (C conversion)
+  instead of `_flatten`'s Python list comp. Audit: `_flatten`
+  calls 93,588 -> **504** per epoch (only genuinely nested inputs
+  still call it); constructions stay 105,195.
 - **Epoch, tiny LM** (story corpus, seq 8, d_model 16, 2 blocks):
   Day 13: 32.58s (backward 67.7%); Day 15: 28.35s (backward
-  67.1%); Day 16: **14.42s (backward 33.3%)** — forward is now
-  two-thirds of the epoch, which is where Month 6 aims next.
-- **Tape vs Tensor** (Day 15–16, `examples/bench_tape_vs_tensor.py`):
-  the tape (no per-op closures, fused linear+ReLU) trains the
-  2->8->1 MLP at 0.51–0.58x the Tensor time, and the deeper
-  2->16->16->1 MLP at 0.56–0.66x — the win holds as the graph
-  grows, and both engines reach the same final loss (gap 0.0000).
-  The tape still cannot run TinyGPT (no LayerNorm, softmax,
-  GELU), so this is an MLP result, not a transformer claim.
+  67.1%); Day 16: 14.42s (backward 33.3%); Day 17: **6.57s**
+  (forward 2.42s, backward 4.15s) — the C `matmul_t` forward cut
+  forward 9.62s -> 2.42s and the fast path cut the rest. Backward
+  is two-thirds of the epoch again, which is where Month 6 aims
+  next.
+- **Tape vs Tensor** (Day 17, `examples/bench_tape_transformer.py`
+  + a re-run of `examples/bench_tape_vs_tensor.py`): the tape
+  *can* run a TransformerBlock now (softmax / layer_norm / tanh /
+  transpose added), but it is **slower** than the Tensor engine on
+  it — 1.50–1.66x on a 1-block TinyGPT (36 records/step), and the
+  MLP ratios flipped too (shallow 1.22x, deep 2.41x, where Day 16
+  measured 0.51x / 0.56–0.66x). The Tensor engine's Day 17 C
+  forward + fast path made it 3–4x faster on these graphs while
+  the tape barely moved, so the tape's Day 15–16 win was a win
+  over a slow Tensor engine, not over the engine as it stands now.
+  Both engines still reach the same final loss on every graph
+  (gap 0.0000).
 - **C core** (Day 3, 13, 14, 16): tiled matmul ~700–1000x the
   naive Python loop; fused SGD step ~18–24x the Python loop.
   Both are narrow wins — the step is a tiny slice of an epoch —
