@@ -19,7 +19,8 @@ what is ours is *how the engine is built*:
    holds a flat list of values and a flat list of records
    ``(op_code, out_idx, in_idx_tuple, saved)`` where op codes are small
    ints (1=ADD, 2=MUL, 3=MATMUL, 4=RELU, 5=SUM, 6=FUSED_LINEAR_RELU,
-   7=SUB, 8=DIV, 9=GATHER).
+   7=SUB, 8=DIV, 9=GATHER, 10=SOFTMAX, 11=LAYERNORM, 12=TANH,
+   13=TRANSPOSE).
    ``backward()`` is a single iterative loop over the tape in reverse.
 4. **Buffer pool**: ``BufferPool`` recycles scratch ``array('f')``
    buffers (transposes and matmul temporaries in backward, plus the
@@ -59,10 +60,15 @@ OP_FUSED_LINEAR_RELU = 6
 OP_SUB = 7
 OP_DIV = 8
 OP_GATHER = 9
+OP_SOFTMAX = 10
+OP_LAYERNORM = 11
+OP_TANH = 12
+OP_TRANSPOSE = 13
 
 OP_NAMES = {0: "none", 1: "add", 2: "mul", 3: "matmul", 4: "relu",
             5: "sum", 6: "fused_linear_relu", 7: "sub", 8: "div",
-            9: "gather"}
+            9: "gather", 10: "softmax", 11: "layernorm", 12: "tanh",
+            13: "transpose"}
 
 DEFAULT_BLOCK = 32
 
@@ -724,6 +730,68 @@ class Tape:
                     pool.release(tmp)
                     pool.release(dt)
                 pool.release(d)
+            elif op == OP_SOFTMAX:
+                v = values[ins[0]]
+                if v.requires_grad:
+                    # grad_i = s_i * (g_i - sum_j g_j * s_j) per slice,
+                    # with s the saved output values (the live output
+                    # is immutable during backward, so reading it is
+                    # safe). Same formula as Tensor.softmax._bw.
+                    s = values[oidx]._data
+                    buf = pool.acquire_dirty(v.numel)
+                    for sl in saved:
+                        dot = 0.0
+                        for i in sl:
+                            dot += g[i] * s[i]
+                        for i in sl:
+                            buf[i] = s[i] * (g[i] - dot)
+                    self._accum(ins[0], buf)
+                    pool.release(buf)
+            elif op == OP_LAYERNORM:
+                v = values[ins[0]]
+                if v.requires_grad:
+                    # dx = inv * (dy - mean(dy) - x_hat * mean(dy*x_hat))
+                    # per slice; x_hat + inv_std + slices are the saved
+                    # values. Same formula as Tensor.layer_norm._bw.
+                    x_hat, inv_std, slices = saved
+                    buf = pool.acquire_dirty(v.numel)
+                    for k, (s0, e0) in enumerate(slices):
+                        n = e0 - s0
+                        inv = inv_std[k]
+                        mean_dy = 0.0
+                        mean_dy_xh = 0.0
+                        for i in range(s0, e0):
+                            mean_dy += g[i]
+                            mean_dy_xh += g[i] * x_hat[i]
+                        mean_dy /= n
+                        mean_dy_xh /= n
+                        for i in range(s0, e0):
+                            buf[i] = inv * (g[i] - mean_dy
+                                            - x_hat[i] * mean_dy_xh)
+                    self._accum(ins[0], buf)
+                    pool.release(buf)
+            elif op == OP_TANH:
+                v = values[ins[0]]
+                if v.requires_grad:
+                    # grad = g * (1 - out^2), out read from the live
+                    # output (immutable during backward).
+                    s = values[oidx]._data
+                    buf = pool.acquire_dirty(v.numel)
+                    for i in range(v.numel):
+                        buf[i] = g[i] * (1.0 - s[i] * s[i])
+                    self._accum(ins[0], buf)
+                    pool.release(buf)
+            elif op == OP_TRANSPOSE:
+                v = values[ins[0]]
+                if v.requires_grad:
+                    # Grad of a transpose is the transpose of the grad.
+                    rows, cols = v.shape
+                    buf = pool.acquire_dirty(v.numel)
+                    for r in range(rows):
+                        for c in range(cols):
+                            buf[r * cols + c] = g[c * rows + r]
+                    self._accum(ins[0], buf)
+                    pool.release(buf)
             else:
                 raise ValueError(f"unknown op code {op}")
 
@@ -934,6 +1002,113 @@ class CoreTensor:
         self._tape._register(self)
         return self._tape._new(out, self.shape, OP_RELU, (self,), mask)
 
+    def tanh(self):
+        """Elementwise tanh. Backward reads the saved output values
+        (``g * (1 - out**2)``) — the live output is immutable during
+        backward, so no extra saved state is needed. What GELU is
+        built from on the tape (see ``examples/bench_tape_transformer.py``).
+        """
+        out = array("f", [math.tanh(float(v)) for v in self._data])
+        if self._tape is None:
+            return CoreTensor(out, self.shape)
+        self._tape._register(self)
+        return self._tape._new(out, self.shape, OP_TANH, (self,), None)
+
+    def softmax(self, dim: int = -1):
+        """Softmax along ``dim`` (default: last). Numerically stable
+        (max-subtraction per slice). Backward is the softmax Jacobian
+        per slice, ``grad_i = s_i * (g_i - sum_j g_j * s_j)`` — the
+        slices ride in ``saved`` (the output values are read from the
+        live output, as for tanh). Same slices and formula as
+        ``Tensor.softmax``.
+        """
+        if len(self.shape) == 1:
+            slices = [list(range(self.numel))]
+        elif len(self.shape) == 2:
+            rows, cols = self.shape
+            d = dim % 2
+            if d == 1:
+                slices = [list(range(r * cols, (r + 1) * cols))
+                          for r in range(rows)]
+            else:
+                slices = [[r * cols + c for r in range(rows)]
+                          for c in range(cols)]
+        else:
+            raise ValueError("softmax only supports 1-d / 2-d CoreTensors")
+        out = array("f", bytes(4 * self.numel))
+        for sl in slices:
+            m = max(float(self._data[i]) for i in sl)
+            exps = [math.exp(float(self._data[i]) - m) for i in sl]
+            total = sum(exps)
+            for i, e in zip(sl, exps):
+                out[i] = e / total
+        if self._tape is None:
+            return CoreTensor(out, self.shape)
+        self._tape._register(self)
+        return self._tape._new(out, self.shape, OP_SOFTMAX, (self,),
+                               tuple(tuple(s) for s in slices))
+
+    def layer_norm(self, eps: float = 1e-5):
+        """LayerNorm over the last dim (per row for 2-d, whole tensor
+        for 1-d): ``(x - mean) / sqrt(var + eps)`` per row. No
+        learnable parameters here — the tape TransformerBlock uses
+        it bare (gamma 1 / beta 0). Backward is the standard formula
+        using the saved normalised values and per-row inverse std
+        (same as ``Tensor.layer_norm``); the slices ride in ``saved``
+        alongside them.
+        """
+        if len(self.shape) == 1:
+            slices = [(0, self.numel)]
+        elif len(self.shape) == 2:
+            rows, cols = self.shape
+            slices = [(r * cols, (r + 1) * cols) for r in range(rows)]
+        else:
+            raise ValueError("layer_norm only supports 1-d / 2-d "
+                             "CoreTensors")
+        out = array("f", bytes(4 * self.numel))
+        x_hat = array("f", bytes(4 * self.numel))
+        inv_std: list[float] = []
+        for s, e in slices:
+            n = e - s
+            mean = sum(float(self._data[i]) for i in range(s, e)) / n
+            var = sum((float(self._data[i]) - mean) ** 2
+                      for i in range(s, e)) / n
+            inv = 1.0 / math.sqrt(var + eps)
+            inv_std.append(inv)
+            for i in range(s, e):
+                x_hat[i] = (float(self._data[i]) - mean) * inv
+                out[i] = x_hat[i]
+        if self._tape is None:
+            return CoreTensor(out, self.shape)
+        self._tape._register(self)
+        return self._tape._new(out, self.shape, OP_LAYERNORM, (self,),
+                               (x_hat, tuple(inv_std), tuple(slices)))
+
+    @property
+    def T(self):
+        return self.transpose()
+
+    def transpose(self):
+        """Transpose a 2-d value: ``out[c, r] = self[r, c]``.
+
+        Backward transposes the grad back. What splits attention
+        scores into ``Q @ K.T`` on the tape (``Tensor.matmul_t``'s
+        transpose-free trick has no tape equivalent yet — the
+        transpose is a real op here, one record per call).
+        """
+        if len(self.shape) != 2:
+            raise ValueError("transpose only supports 2-d CoreTensors")
+        rows, cols = self.shape
+        out = array("f", bytes(4 * rows * cols))
+        for r in range(rows):
+            for c in range(cols):
+                out[c * rows + r] = self._data[r * cols + c]
+        if self._tape is None:
+            return CoreTensor(out, (cols, rows))
+        self._tape._register(self)
+        return self._tape._new(out, (cols, rows), OP_TRANSPOSE,
+                               (self,), None)
+
     def sum(self):
         out = array("f", [sum(self._data)])
         if self._tape is None:
@@ -1067,7 +1242,8 @@ def fused_sgd_step(params, grads, lr: float, momentum: float = 0.0,
 
 __all__ = [
     "OP_NONE", "OP_ADD", "OP_MUL", "OP_MATMUL", "OP_RELU", "OP_SUM",
-    "OP_FUSED_LINEAR_RELU", "OP_SUB", "OP_DIV", "OP_GATHER", "OP_NAMES",
+    "OP_FUSED_LINEAR_RELU", "OP_SUB", "OP_DIV", "OP_GATHER",
+    "OP_SOFTMAX", "OP_LAYERNORM", "OP_TANH", "OP_TRANSPOSE", "OP_NAMES",
     "DEFAULT_BLOCK",
     "C_AVAILABLE", "c_available",
     "BufferPool", "Tape", "CoreTensor",
