@@ -15,6 +15,17 @@ largest graphs both engines can run. Day 16: the tape gained sub,
 div and gather_rows, so the deeper comparison below uses the real
 MSE loss (``(pred - y)`` then ``/ 64``) instead of the Day 15
 workarounds (``pred + y * -1.0``, ``* (1/64)``).
+Day 17: the tape gained softmax / layer_norm / tanh / transpose, so
+it *can* run a TransformerBlock now — see
+``examples/bench_tape_transformer.py`` for that comparison, and
+note its verdict: the tape is slower there (1.50-1.66x), and
+re-running *this* file on Day 17 also flips the MLP ratios
+(shallow 1.22x, deep 2.41x — tape slower). The Tensor engine's Day 17
+C ``matmul_t`` forward + ``__init__`` fast path made it 3-4x faster
+on these graphs while the tape barely moved, so the tape's Day 15-16
+win was a win over a slow Tensor engine, not over the engine as it
+stands now. The numbers below are still the live measurement of
+this file — they are what flipped.
 The tape path builds a fresh Tape + fresh leaves per step (the tape
 replays every record on backward, so one backward per tape) and that
 leaf-copy cost is inside the tape timing. The MLPs' hidden layers
