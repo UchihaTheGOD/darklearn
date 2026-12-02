@@ -22,9 +22,11 @@ from typing import Iterable, Sequence, Union
 # ``matmul_t._bw`` stay the path.
 try:
     from .darkcore import C_AVAILABLE as _C_AVAILABLE
+    from .darkcore import matmul_t_c as _matmul_t_c
     from .darkcore import matmul_t_grads_c as _matmul_t_grads_c
 except Exception:  # pragma: no cover - C core missing / old build
     _C_AVAILABLE = False
+    _matmul_t_c = None
     _matmul_t_grads_c = None
 
 Number = Union[int, float]
@@ -548,14 +550,21 @@ class Tensor:
         if k1 != k2:
             raise ValueError(
                 f"matmul_t shape mismatch {self.shape} @ {other.shape}.T")
-        out_flat = [0.0] * (m * n)
-        for i in range(m):
-            for j in range(n):
-                s = 0.0
-                for k in range(k1):
-                    s += (float(self._data[i * k1 + k])
-                          * float(other._data[j * k1 + k]))
-                out_flat[i * n + j] = s
+        if _C_AVAILABLE:
+            # Day 17: one C call for the forward (A @ B.T, double
+            # accumulation in k order — matches the Python loops
+            # below to float32 rounding). The loops stay as the
+            # fallback when the C core is not built.
+            out_flat = _matmul_t_c(self._data, other._data, m, k1, n)
+        else:
+            out_flat = [0.0] * (m * n)
+            for i in range(m):
+                for j in range(n):
+                    s = 0.0
+                    for k in range(k1):
+                        s += (float(self._data[i * k1 + k])
+                              * float(other._data[j * k1 + k]))
+                    out_flat[i * n + j] = s
         out = self._new(out_flat, (m, n), (self, other), "matmul_t",
                         lambda: None)
 

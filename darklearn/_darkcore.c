@@ -4,7 +4,8 @@
  * block 32, i-k-j order), fused linear+ReLU, the fused SGD step, and
  * the two matmuls a tape backward needs for C = A @ B (G @ B.T and
  * A.T @ G, in one call) — plus the same pair for C = A @ B.T
- * (``matmul_t_grads``), which ``Tensor.matmul_t``'s backward uses.
+ * (``matmul_t_grads``), which ``Tensor.matmul_t``'s backward uses,
+ * and the ``matmul_t`` forward itself (A @ B.T, no transposed copy).
  * No external libraries, only the C stdlib and the CPython C API.
  *
  * Inputs/outputs cross the boundary as raw float32 bytes: the Python
@@ -108,6 +109,67 @@ darkcore_matmul(PyObject *self, PyObject *args)
                     }
                 }
             }
+        }
+    }
+
+    PyBuffer_Release(&a_buf);
+    PyBuffer_Release(&b_buf);
+    return out;
+}
+
+/* --- matmul_t forward ------------------------------------------------- */
+/* matmul_t(a, b, m, k, n) -> bytes of shape (m, n), float32.
+ * a: (m, k), b: (n, k), both row-major. out[i,j] = sum_k a[i,k]*b[j,k]
+ * — the forward of ``Tensor.matmul_t`` (``self @ other.T``) without
+ * materialising the transpose. Day 16's profile made the matmul_t
+ * forward the top cProfile sink (13.5s own over 6,030 calls, after
+ * the C grads fixed its backward), so this is the C path for it.
+ * Double accumulation in k order, the same order as the Python
+ * loops in ``Tensor.matmul_t``, so results match them to float32
+ * rounding. Zero-size dims return empty bytes.
+ */
+static PyObject *
+darkcore_matmul_t(PyObject *self, PyObject *args)
+{
+    PyObject *a_obj, *b_obj;
+    Py_ssize_t m, k, n;
+    if (!PyArg_ParseTuple(args, "OOnnn", &a_obj, &b_obj, &m, &k, &n))
+        return NULL;
+    if (m < 0 || k < 0 || n < 0) {
+        PyErr_SetString(PyExc_ValueError, "m, k, n must be >= 0");
+        return NULL;
+    }
+
+    Py_buffer a_buf, b_buf;
+    if (get_float_buffer(a_obj, &a_buf, "a") < 0) return NULL;
+    if (get_float_buffer(b_obj, &b_buf, "b") < 0) {
+        PyBuffer_Release(&a_buf);
+        return NULL;
+    }
+    if (check_len(&a_buf, m * k, "a") < 0 ||
+        check_len(&b_buf, n * k, "b") < 0) {
+        PyBuffer_Release(&a_buf);
+        PyBuffer_Release(&b_buf);
+        return NULL;
+    }
+
+    PyObject *out = PyBytes_FromStringAndSize(
+        NULL, m * n * (Py_ssize_t)sizeof(float));
+    if (out == NULL) {
+        PyBuffer_Release(&a_buf);
+        PyBuffer_Release(&b_buf);
+        return NULL;
+    }
+    float *a = (float *)a_buf.buf;
+    float *b = (float *)b_buf.buf;
+    float *o = (float *)PyBytes_AS_STRING(out);
+
+    for (Py_ssize_t i = 0; i < m; i++) {
+        for (Py_ssize_t j = 0; j < n; j++) {
+            double s = 0.0;
+            for (Py_ssize_t k2 = 0; k2 < k; k2++)
+                s += (double)a[i * k + k2] * (double)b[j * k + k2];
+            o[i * n + j] = (float)s;
         }
     }
 
@@ -479,6 +541,9 @@ darkcore_fused_sgd(PyObject *self, PyObject *args)
 static PyMethodDef DarkcoreMethods[] = {
     {"matmul", darkcore_matmul, METH_VARARGS,
      "matmul(a, b, m, k, n, block=32) -> bytes: tiled float32 matmul."},
+    {"matmul_t", darkcore_matmul_t, METH_VARARGS,
+     "matmul_t(a, b, m, k, n) -> bytes: A @ B.T for A (m,k), B (n,k), "
+     "the forward of Tensor.matmul_t, no transposed copy."},
     {"matmul_grads", darkcore_matmul_grads, METH_VARARGS,
      "matmul_grads(g, a, b, m, k, n) -> (bytes, bytes): "
      "grad_a = G @ B.T, grad_b = A.T @ G for a matmul backward."},

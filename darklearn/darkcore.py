@@ -274,6 +274,24 @@ def matmul_c(a, b, m: int, k: int, n: int, block: int = DEFAULT_BLOCK):
     return out
 
 
+def matmul_t_c(a, b, m: int, k: int, n: int):
+    """``A @ B.T`` via the C core: ``a`` is (m, k), ``b`` is (n, k).
+
+    Returns a fresh ``array('f')`` of shape (m, n) — the forward of
+    ``Tensor.matmul_t`` with no transposed copy built. Double
+    accumulation in k order, the same order as the Python loops in
+    ``Tensor.matmul_t``, so results match them to float32 rounding.
+    Raises if C is unavailable.
+    """
+    if not C_AVAILABLE:
+        raise RuntimeError("C core not built — run scripts/build_c.py, "
+                           "or use the pure-Python matmul_t instead")
+    raw = _C.matmul_t(a, b, m, k, n)
+    out = array("f")
+    out.frombytes(raw)
+    return out
+
+
 def matmul_grads_c(g, a, b, m: int, k: int, n: int):
     """Both matmul grads for ``C = A @ B`` via the C core.
 
@@ -1054,7 +1072,7 @@ __all__ = [
     "C_AVAILABLE", "c_available",
     "BufferPool", "Tape", "CoreTensor",
     "matmul_tiled", "matmul_tiled_into", "matmul_rows", "matmul_rows_into",
-    "matmul_c", "matmul", "matmul_grads_c", "matmul_t_grads_c",
+    "matmul_c", "matmul", "matmul_t_c", "matmul_grads_c", "matmul_t_grads_c",
     "fused_linear_relu_raw", "fused_linear_relu_c", "fused_linear_relu",
     "fused_sgd_step", "fused_sgd_step_py", "fused_sgd_step_c",
 ]

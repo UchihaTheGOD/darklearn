@@ -24,7 +24,7 @@ from .checkpoint import (load_checkpoint, load_state_dict,
                          load_tokenizer_state, save_checkpoint,
                          state_dict, tokenizer_state)
 from .darkcore import (Tape, CoreTensor, BufferPool, matmul_tiled,
-                       matmul_rows, matmul, matmul_grads_c,
+                       matmul_rows, matmul, matmul_t_c, matmul_grads_c,
                        matmul_t_grads_c,
                        fused_linear_relu,
                        fused_sgd_step, fused_sgd_step_py,
@@ -49,7 +49,7 @@ __all__ = [
     "state_dict", "load_state_dict", "tokenizer_state",
     "load_tokenizer_state", "save_checkpoint", "load_checkpoint",
     "Tape", "CoreTensor", "BufferPool", "matmul_tiled", "matmul_rows",
-    "matmul", "matmul_grads_c", "matmul_t_grads_c", "fused_linear_relu", "fused_sgd_step", "fused_sgd_step_py",
+    "matmul", "matmul_t_c", "matmul_grads_c", "matmul_t_grads_c", "fused_linear_relu", "fused_sgd_step", "fused_sgd_step_py",
     "fused_sgd_step_c",
     "C_AVAILABLE", "c_available",
 ]
