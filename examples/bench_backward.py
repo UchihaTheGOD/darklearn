@@ -19,6 +19,12 @@ before/after numbers are comparable:
   Day 15 per-call numbers (forward+backward, same shapes):
   (8,16)@(16,16) 1.08 ms, (8,16)@(384,16) 29.08 ms,
   (8,64)@(16,64) 4.66 ms.
+- ``Tensor.matmul_t`` forward only (Day 17): the C forward
+  (``matmul_t``: A @ B.T, double accumulation, no transposed copy)
+  vs the Python triple loop, same toggle. Day 16's profile made
+  this forward the top cProfile sink (13.5s own over 6,030 calls
+  in one epoch), so this section is the number that decides
+  whether the C forward moved the epoch.
 
     python3 examples/bench_backward.py
 
@@ -40,6 +46,21 @@ from darklearn.darkcore import Tape
 
 # Baseline (pre-pooling, 2026-11-28, this VM):
 BASELINE_BACKWARD = {(8, 16, 8): 0.45, (32, 32, 32): 4.83}
+
+
+def _time_matmul_t_fwd(m, k, n, reps):
+    """Forward of ``a.matmul_t(b)`` only, ms per call.
+
+    No grads (``requires_grad=False``), so the graph nodes are
+    built but no backward runs — this isolates the forward loops
+    the Day 17 C kernel replaces.
+    """
+    a = Tensor.randn((m, k), seed=0)
+    b = Tensor.randn((n, k), seed=1)
+    t0 = time.perf_counter()
+    for _ in range(reps):
+        a.matmul_t(b)
+    return (time.perf_counter() - t0) / reps * 1000.0
 
 
 def _time_matmul_t(m, k, n, reps):
@@ -121,6 +142,25 @@ def main():
         tensor_mod._C_AVAILABLE = False  # force the Python loops
         try:
             ms_py = _time_matmul_t(m, k, n, reps)
+        finally:
+            tensor_mod._C_AVAILABLE = True
+        print(f"  ({m},{k})@({n},{k}).T: {ms_c:>9.2f} {ms_py:>9.2f} "
+              f"{ms_py / ms_c:>7.2f}x")
+
+    # matmul_t forward only: C forward vs the Python triple loop.
+    print("\nmatmul_t forward only (ms/call, C vs Python loops):")
+    print(f"  {'shape':>18} {'C':>9} {'Python':>9} {'speedup':>8}")
+    for (m, k, n), reps in [((8, 16, 16), 200), ((8, 16, 384), 50),
+                            ((8, 64, 16), 100)]:
+        if not dc.C_AVAILABLE:
+            print("  C core not built — Python numbers only")
+            ms_py = _time_matmul_t_fwd(m, k, n, reps)
+            print(f"  ({m},{k})@({n},{k}).T: {ms_py:>9.2f} (Python only)")
+            continue
+        ms_c = _time_matmul_t_fwd(m, k, n, reps)
+        tensor_mod._C_AVAILABLE = False  # force the Python loops
+        try:
+            ms_py = _time_matmul_t_fwd(m, k, n, reps)
         finally:
             tensor_mod._C_AVAILABLE = True
         print(f"  ({m},{k})@({n},{k}).T: {ms_c:>9.2f} {ms_py:>9.2f} "
