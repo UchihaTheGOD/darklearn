@@ -15,8 +15,9 @@ time + loss:
   ``gather_rows``, Q/K/V via ``@`` on (in, out)-layout leaves
   (the transpose of the Linear layout, so no transpose record is
   needed there), scores via ``q @ k.transpose()``, causal mask
-  added as a constant, ``softmax``, GELU composed from ``tanh``
-  (verified against ``nn.GELU`` in ``test_day17.py``).
+  added as a constant, ``softmax``, fused ``gelu()`` (one record —
+  Day 18; the composed form was 9 records and 24.1% of the step,
+  see ``examples/profile_tape_block.py``).
 
 Both paths start from the *same* weights (seeded Linears, read out
 once), train the same 8-token window for 30 steps with the same
@@ -118,7 +119,7 @@ def tape_block(x, leaves, scale, mask):
     x = x + attn @ leaves["wo"]
     h2 = x.layer_norm()
     m = h2 @ leaves["w1"] + leaves["b1"]
-    m = _tape_gelu(m)
+    m = m.gelu()  # one fused record (Day 18); was _tape_gelu (9 records)
     m = m @ leaves["w2"] + leaves["b2"]
     return x + m
 

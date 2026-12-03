@@ -126,6 +126,67 @@ def test_core_init_fast_path_gradcheck():
         [1.0, 2.0, 3.0])
 
 
+# -- fused tape GELU (OP_GELU) ------------------------------------------------
+
+def _composed_gelu(x):
+    """The 9-record composed GELU from bench_tape_transformer.py."""
+    import math
+    c = math.sqrt(2.0 / math.pi)
+    x3 = x * x * x
+    inner = (x + 0.044715 * x3) * c
+    return 0.5 * x * (1.0 + inner.tanh())
+
+
+def test_core_gelu_forward():
+    import math
+    from darklearn import GELU as NNGELU
+    # Forward matches nn.GELU's formula, computed in plain Python.
+    vals = [-2.0, -1.0, -0.5, 0.0, 0.5, 1.0, 2.0]
+    c = math.sqrt(2.0 / math.pi)
+    expected = [0.5 * x * (1.0 + math.tanh(c * (x + 0.044715 * x ** 3)))
+                for x in vals]
+    x = CoreTensor(list(vals))
+    _close(x.gelu().tolist(), expected, tol=1e-5)
+    # And matches the nn.GELU module on a 2-d input.
+    t = CoreTensor([[-1.0, 0.5], [2.0, -0.25]], shape=(2, 2))
+    from darklearn import Tensor
+    nn_out = NNGELU()(Tensor([[-1.0, 0.5], [2.0, -0.25]])).tolist()
+    _close_2d(t.gelu().tolist(), nn_out, tol=1e-4)
+
+
+def test_core_gelu_matches_composed():
+    # Fused vs composed: same values and same grads on one tape each.
+    vals = [-1.5, -0.25, 0.0, 0.75, 2.0]
+
+    def run(fused):
+        tape = Tape()
+        a = tape.leaf(list(vals))
+        y = a.gelu() if fused else _composed_gelu(a)
+        loss = (y * y).sum()
+        loss.backward()
+        return y.tolist(), list(a.grad)
+
+    y_f, g_f = run(True)
+    y_c, g_c = run(False)
+    _close(y_f, y_c, tol=1e-4)
+    _close(g_f, g_c, tol=1e-4)
+
+
+def test_core_gelu_gradcheck():
+    _tape_gradcheck_1(lambda a: (a.gelu() * a.gelu()).sum(),
+                      [0.5, -1.0, 1.5])
+    _tape_gradcheck_1(lambda a: a.gelu().sum(), [-2.0, 0.0, 2.0])
+
+
+def test_core_gelu_no_tape():
+    # Plain value, no tape: still works, no record created.
+    x = CoreTensor([1.0, -1.0])
+    y = x.gelu()
+    assert y._tape is None
+    assert len(y.tolist()) == 2
+    assert y.tolist()[0] > 0.0 > y.tolist()[1]
+
+
 if __name__ == "__main__":
     for name, fn in sorted(list(globals().items())):
         if name.startswith("test_") and callable(fn):

@@ -14,11 +14,11 @@ seq 8, single head, exact GELU, 30 steps). Two views, both printed:
    forward (block + head + MSE loss), ``loss.backward()``, and the
    fused SGD step.
 2. A record census of one step's tape (records by op code — how
-   many of the 36 are the composed GELU's ~8 records), plus an
-   isolated timing of the composed GELU alone (forward + backward
-   on an (8, 64) leaf, 30 reps) so its share of the step is a
-   measured number, not a guess. A cProfile of one full tape step
-   (forward + backward) is printed too.
+   many of the 28 are the fused GELU's 1 record, vs 9 composed),
+   plus an isolated timing of the GELU alone, composed vs fused
+   (forward + backward on an (8, 64) leaf, 30 reps) so the fused
+   op's saving is a measured number, not a guess. A cProfile of
+   one full tape step (forward + backward) is printed too.
 
     python3 examples/profile_tape_block.py
 
@@ -107,23 +107,32 @@ def build_step(A, ids, vocab, pos_flat, mask_flat, onehot_flat, scale):
 
 
 def time_gelu_isolated():
-    """Composed GELU alone, forward + backward, on an (8, 64) leaf
-    (the MLP width in the tape block) — 30 reps, fresh tape each."""
+    """GELU alone, composed vs fused, forward + backward, on an
+    (8, 64) leaf (the MLP width in the tape block) — 30 reps,
+    fresh tape each. Returns (composed_ms, fused_ms, records)."""
     n = SEQ_LEN * 4 * D_MODEL
     vals = [0.01 * ((i * 7) % 13 - 6) for i in range(n)]
-    fwd_s = bwd_s = 0.0
     reps = 30
-    for _ in range(reps):
-        tape = Tape()
-        x = tape.leaf(list(vals), shape=(SEQ_LEN, 4 * D_MODEL))
-        t0 = time.perf_counter()
-        y = _tape_gelu(x)
-        loss = (y * y).sum()
-        fwd_s += time.perf_counter() - t0
-        t0 = time.perf_counter()
-        loss.backward()
-        bwd_s += time.perf_counter() - t0
-    return fwd_s / reps, bwd_s / reps, len(tape.records)
+
+    def time_one(fn):
+        fwd_s = bwd_s = 0.0
+        n_records = 0
+        for _ in range(reps):
+            tape = Tape()
+            x = tape.leaf(list(vals), shape=(SEQ_LEN, 4 * D_MODEL))
+            t0 = time.perf_counter()
+            y = fn(x)
+            loss = (y * y).sum()
+            fwd_s += time.perf_counter() - t0
+            t0 = time.perf_counter()
+            loss.backward()
+            bwd_s += time.perf_counter() - t0
+            n_records = len(tape.records)
+        return fwd_s / reps, bwd_s / reps, n_records
+
+    c_fwd, c_bwd, c_records = time_one(_tape_gelu)
+    f_fwd, f_bwd, f_records = time_one(lambda x: x.gelu())
+    return (c_fwd, c_bwd, c_records), (f_fwd, f_bwd, f_records)
 
 
 def main():
@@ -171,13 +180,20 @@ def main():
     for name, n in sorted(census.items(), key=lambda kv: -kv[1]):
         print(f"  {name:18s} {n:3d}")
 
-    g_fwd, g_bwd, g_records = time_gelu_isolated()
-    print(f"\n== composed GELU in isolation, (8, 64), {g_records} records ==")
-    print(f"  forward:  {1000 * g_fwd:.3f} ms   backward: {1000 * g_bwd:.3f} ms"
-          f"   total: {1000 * (g_fwd + g_bwd):.3f} ms")
-    print(f"  share of one tape step "
-          f"({1000 * total / STEPS:.2f} ms): "
-          f"{100 * (g_fwd + g_bwd) / (total / STEPS):.1f}%")
+    (c_fwd, c_bwd, c_records), (f_fwd, f_bwd, f_records) = \
+        time_gelu_isolated()
+    c_total = c_fwd + c_bwd
+    f_total = f_fwd + f_bwd
+    step_ms = 1000 * total / STEPS
+    print(f"\n== GELU in isolation, (8, 64) ==")
+    print(f"  composed ({c_records} records): forward {1000 * c_fwd:.3f} ms"
+          f" + backward {1000 * c_bwd:.3f} ms = {1000 * c_total:.3f} ms"
+          f"  ({100 * c_total / (total / STEPS):.1f}% of one tape step)")
+    print(f"  fused    ({f_records} record):  forward {1000 * f_fwd:.3f} ms"
+          f" + backward {1000 * f_bwd:.3f} ms = {1000 * f_total:.3f} ms"
+          f"  ({100 * f_total / (total / STEPS):.1f}% of one tape step)")
+    print(f"  fused/composed: {f_total / c_total:.2f}x "
+          f"(saves {1000 * (c_total - f_total):.3f} ms per step)")
 
     print("\n== cProfile: one full tape step (build + forward + backward) ==")
     pr = cProfile.Profile()
