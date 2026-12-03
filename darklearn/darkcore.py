@@ -812,23 +812,43 @@ class CoreTensor:
         if data is None:
             data = 0.0
         if isinstance(data, CoreTensor):
-            flat = list(data._data)
+            # Copy in C: ``array("f", other._data)`` copies without a
+            # Python-level float loop (the old ``list(...)`` ran one
+            # per construction — and the tape rebuilds ~11 leaves per
+            # step, so this is the tape's cheapest win).
+            self._data: array = array("f", data._data)
             inferred = data.shape
         elif isinstance(data, array):
-            flat = [float(v) for v in data]
-            inferred = shape if shape is not None else (len(flat),)
+            # Same: the constructor copies in C, no ``[float(x) ...]``.
+            self._data = array("f", data)
+            inferred = shape if shape is not None else (len(data),)
+        elif isinstance(data, list):
+            # Fast path (Day 18, mirrors Tensor's Day 17 fast path):
+            # a flat list of numbers goes straight to the array
+            # constructor, which converts to float32 in C — skipping
+            # ``_flatten``'s Python list comp. Nested lists raise
+            # TypeError from the constructor and fall back to
+            # ``_flatten``, which also keeps the old behaviour for
+            # non-numeric elements (e.g. the string "1.5" still
+            # converts via ``float()``).
+            try:
+                self._data = array("f", data)
+                inferred = shape if shape is not None else (len(data),)
+            except TypeError:
+                flat, inferred = _flatten(data)
+                self._data = array("f", flat)
         else:
             flat, inferred = _flatten(data)
             if inferred is None:
                 inferred = shape
+            self._data = array("f", flat)
         if shape is not None:
             shape_t = tuple(shape)
-            if _numel(shape_t) != len(flat):
+            if _numel(shape_t) != len(self._data):
                 raise ValueError(
                     f"shape {shape_t} needs {_numel(shape_t)} elements, "
-                    f"got {len(flat)}")
+                    f"got {len(self._data)}")
             inferred = shape_t
-        self._data: array = array("f", flat)
         self.shape: tuple = tuple(inferred)
         self.requires_grad = bool(requires_grad)
         self._tape = tape
