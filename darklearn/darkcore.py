@@ -20,7 +20,7 @@ what is ours is *how the engine is built*:
    ``(op_code, out_idx, in_idx_tuple, saved)`` where op codes are small
    ints (1=ADD, 2=MUL, 3=MATMUL, 4=RELU, 5=SUM, 6=FUSED_LINEAR_RELU,
    7=SUB, 8=DIV, 9=GATHER, 10=SOFTMAX, 11=LAYERNORM, 12=TANH,
-   13=TRANSPOSE).
+   13=TRANSPOSE, 14=GELU).
    ``backward()`` is a single iterative loop over the tape in reverse.
 4. **Buffer pool**: ``BufferPool`` recycles scratch ``array('f')``
    buffers (transposes and matmul temporaries in backward, plus the
@@ -64,11 +64,17 @@ OP_SOFTMAX = 10
 OP_LAYERNORM = 11
 OP_TANH = 12
 OP_TRANSPOSE = 13
+OP_GELU = 14
 
 OP_NAMES = {0: "none", 1: "add", 2: "mul", 3: "matmul", 4: "relu",
             5: "sum", 6: "fused_linear_relu", 7: "sub", 8: "div",
             9: "gather", 10: "softmax", 11: "layernorm", 12: "tanh",
-            13: "transpose"}
+            13: "transpose", 14: "gelu"}
+
+# Exact-tanh GELU constants (same as nn.GELU): g(x) =
+# 0.5*x*(1+tanh(c*(x+a*x^3))).
+_GELU_A = 0.044715
+_GELU_C = math.sqrt(2.0 / math.pi)
 
 DEFAULT_BLOCK = 32
 
@@ -781,6 +787,27 @@ class Tape:
                         buf[i] = g[i] * (1.0 - s[i] * s[i])
                     self._accum(ins[0], buf)
                     pool.release(buf)
+            elif op == OP_GELU:
+                v = values[ins[0]]
+                if v.requires_grad:
+                    # Exact-tanh GELU: g(x) = 0.5*x*(1+tanh(u)),
+                    # u = c*(x+a*x^3). dg/dx = 0.5*(1+t) +
+                    # 0.5*x*(1-t^2)*c*(1+3*a*x^2), with t = tanh(u)
+                    # saved from forward; x is read from the live
+                    # input (immutable during backward — same
+                    # pattern as tanh).
+                    t = saved
+                    xd = v._data
+                    buf = pool.acquire_dirty(v.numel)
+                    for i in range(v.numel):
+                        x = xd[i]
+                        ti = t[i]
+                        buf[i] = g[i] * (0.5 * (1.0 + ti)
+                                         + 0.5 * x * (1.0 - ti * ti)
+                                         * _GELU_C
+                                         * (1.0 + 3.0 * _GELU_A * x * x))
+                    self._accum(ins[0], buf)
+                    pool.release(buf)
             elif op == OP_TRANSPOSE:
                 v = values[ins[0]]
                 if v.requires_grad:
@@ -1034,6 +1061,32 @@ class CoreTensor:
         self._tape._register(self)
         return self._tape._new(out, self.shape, OP_TANH, (self,), None)
 
+    def gelu(self):
+        """Exact-tanh GELU in one record: ``0.5*x*(1+tanh(u))``,
+        ``u = c*(x+a*x^3)`` — the same formula (and constants) as
+        ``nn.GELU``.
+
+        The composed form (``_tape_gelu`` in
+        ``examples/bench_tape_transformer.py``) is 9 records; the
+        profile in ``examples/profile_tape_block.py`` measured it
+        at 24.1% of a tape TransformerBlock step, so the fused
+        record exists to remove that composition cost. Forward
+        computes tanh(u) once per element and saves it; backward
+        is the analytic derivative from the saved t and the live
+        input.
+        """
+        out = array("f", bytes(4 * self.numel))
+        t = array("f", bytes(4 * self.numel))
+        for i, v in enumerate(self._data):
+            x = float(v)
+            ti = math.tanh(_GELU_C * (x + _GELU_A * x * x * x))
+            t[i] = ti
+            out[i] = 0.5 * x * (1.0 + ti)
+        if self._tape is None:
+            return CoreTensor(out, self.shape)
+        self._tape._register(self)
+        return self._tape._new(out, self.shape, OP_GELU, (self,), t)
+
     def softmax(self, dim: int = -1):
         """Softmax along ``dim`` (default: last). Numerically stable
         (max-subtraction per slice). Backward is the softmax Jacobian
@@ -1263,7 +1316,8 @@ def fused_sgd_step(params, grads, lr: float, momentum: float = 0.0,
 __all__ = [
     "OP_NONE", "OP_ADD", "OP_MUL", "OP_MATMUL", "OP_RELU", "OP_SUM",
     "OP_FUSED_LINEAR_RELU", "OP_SUB", "OP_DIV", "OP_GATHER",
-    "OP_SOFTMAX", "OP_LAYERNORM", "OP_TANH", "OP_TRANSPOSE", "OP_NAMES",
+    "OP_SOFTMAX", "OP_LAYERNORM", "OP_TANH", "OP_TRANSPOSE", "OP_GELU",
+    "OP_NAMES",
     "DEFAULT_BLOCK",
     "C_AVAILABLE", "c_available",
     "BufferPool", "Tape", "CoreTensor",
