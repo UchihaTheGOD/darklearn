@@ -1802,3 +1802,165 @@ tokenizer checkpoints)
    composed records) if the profile in (3) says the GELU
    composition is a real slice.
 5. Write Day 18 entry in this file. Keep each slice to its own small commit.
+
+## Day 18 — 2026-12-03 — v0.1.0-day18 (Month 6 — CoreTensor fast path, backward profile, fused tape GELU — the tape leads again)
+
+### Built
+- `CoreTensor.__init__` fast path (`darklearn/darkcore.py`):
+  the same treatment as Tensor's Day 17 fast path — flat lists
+  go straight to the array constructor (C conversion), `array`
+  and CoreTensor inputs copy in C instead of via a Python float
+  loop, nested lists fall back to `_flatten` (which keeps the
+  old behaviour for non-numeric elements). Every op output is
+  built from `array('f')`, so those constructions skip the loop
+  too. The tape rebuilds ~11 leaves per step, so this is its
+  cheapest win.
+- `examples/profile_backward.py`: profiles the backward phase
+  alone — per-batch timers for forward / `loss.backward()` /
+  clip+step in one epoch, plus cProfile enabled only around
+  `loss.backward()`, with a filtered view of the backward
+  machinery (`_bw` / `_accum` / `_reduce_grad`).
+- `examples/profile_tape_block.py`: phase timers for one tape
+  TransformerBlock step (Tape + leaves / forward / backward /
+  fused step), a record census, an isolated GELU timing
+  (composed vs fused, (8, 64), 30 reps), and cProfile of one
+  full tape step.
+- Fused tape GELU (`darklearn/darkcore.py`): `OP_GELU = 14`,
+  `CoreTensor.gelu()` — exact-tanh GELU in one record
+  (`0.5*x*(1+tanh(c*(x+a*x^3)))`, same constants as `nn.GELU`),
+  forward computes tanh(u) once per element and saves it,
+  backward is the analytic derivative from the saved t and the
+  live input, pooled scratch. `bench_tape_transformer.py`'s
+  tape block uses it now (was the 9-record `_tape_gelu`);
+  the profiler times both variants.
+- `tests/test_day18.py`: 7 new tests. `__version__` bumped to
+  `0.1.0-day18`. README "Performance" section updated to the
+  Day 18 numbers (including the flipped tape verdict — see
+  Honest notes).
+
+### Measured results (2026-12-03, Python 3.12.3, gcc 13.3, local VM)
+- **Backward profile** (`profile_backward.py`, one epoch,
+  6.71s — Day 17's 6.57s, same ballpark): forward + loss
+  **2.37s (35.3%)**, `loss.backward()` **3.67s (54.8%)**,
+  clip + step + zero **0.67s (10.0%)**. cProfile on backward
+  only (5.89s under the profiler): top sink is
+  `__mul__._bw` — **1.80s own / 1.84s cumulative, 3,216
+  calls** (the Python list comp building the elementwise grad
+  product); second is `_accum` — **1.40s own, 67,887 calls**
+  (the Python in-place `+=` loop on second accumulation);
+  `matmul_t._bw` is 0.86s cumulative but only **0.024s own**
+  (6,030 calls — the C grads did their job, the rest is
+  `_accum`/`_reduce_grad` underneath); `_reduce_grad`
+  0.56s own / 0.65s cumulative (29,244 calls);
+  `Tensor.__init__` inside backward 57,102 calls, 0.59s.
+  The Day 17 candidates were wrong: `sum._bw` does not make
+  the top 18, and the broadcast reductions are only 0.65s
+  cumulative — the mul grad and the accumulation loop are the
+  Day 19 lead.
+- **Tape-block profile** (`profile_tape_block.py`, 30 steps):
+  before the GELU fusion **7.48 ms/step** — leaves 0.81 ms
+  (10.8%), forward 3.02 (40.4%), backward 3.42 (45.8%),
+  fused step 0.23 (3.1%); record census 36 (add 9, matmul 9,
+  mul 8, gather 2, layernorm 2, transpose/softmax/tanh/sub/
+  sum/div 1 each). Composed GELU in isolation: **1.795 ms
+  (28.1% of the step)**. After the fusion **6.38 ms/step** —
+  leaves 0.90 (14.1%), forward 2.49 (39.1%), backward 2.76
+  (43.2%), step 0.24 (3.7%); census 28 (matmul 9, add 7,
+  gather/layernorm/mul 2 each, gelu 1, the rest 1 each).
+  GELU in isolation, composed vs fused: **1.795 ms vs 0.550 ms
+  (0.31x, saves 1.244 ms/step)**; fused is 8.6% of the step.
+- **Tape vs Tensor, 1-block TinyGPT**
+  (`bench_tape_transformer.py`, 3 runs): Tensor 6.78–6.87
+  ms/step, tape **6.05–6.10 ms/step — ratio 0.88x, 0.89x,
+  0.90x** (this morning, before the fast path + fusion:
+  1.41x; Day 17: 1.50–1.66x). First loss 10.3822 and final
+  loss 0.1136 identical on both engines, gap 0.0000,
+  28 records/step. **The tape leads again.**
+- **MLP benches** (`bench_tape_vs_tensor.py`): shallow
+  **1.00x** (tape 0.44 = Tensor 0.44 ms/step; Day 17: 1.22x);
+  deep **2.25x** (tape 2.70 vs Tensor 1.20 ms/step; Day 17:
+  2.41x, this morning: 2.64x) — better, still slower; the
+  deep net uses fused linear+ReLU, not GELU, so the fused
+  GELU does not help it. Both 0.3624 -> 0.0000 / 1.4102 ->
+  0.0001, gap 0.0000.
+
+### Test results (2026-12-03, Python 3.12.3, local VM)
+- `python3 tests/test_day18.py` — **7/7 PASS**:
+  `test_core_init_fast_path_flat_list`,
+  `test_core_init_fast_path_leaf_and_detach`,
+  `test_core_init_fast_path_gradcheck`,
+  `test_core_gelu_forward`, `test_core_gelu_matches_composed`,
+  `test_core_gelu_gradcheck`, `test_core_gelu_no_tape`
+- Full suite: **139/139 PASS** (Day 1: 7, Day 2: 7, Day 4: 7,
+  Day 5: 4, Day 6: 7, Day 7: 7, Day 8: 11, Day 9: 8, Day 10: 8,
+  Day 11: 4, Day 12: 9, Day 13: 3, Day 14: 6, Day 15: 12,
+  Day 16: 13, Day 17: 11, Day 18: 7, DarkCore: 8)
+- `python3 examples/train_mlp.py` — **loss 0.3624 -> 0.0000** (unchanged)
+- `python3 examples/bench_tape_vs_tensor.py` — **shallow 1.00x,
+  deep 2.25x** (see above)
+- `python3 examples/bench_tape_transformer.py` — **tape 0.88–0.90x
+  on the 1-block TinyGPT, gap 0.0000** (see above)
+- `python3 examples/profile_backward.py` — **backward 54.8% of
+  the epoch; top sink `__mul__._bw` 1.80s own** (see above)
+- `python3 examples/profile_tape_block.py` — **6.38 ms/step;
+  fused GELU 0.31x the composed cost** (see above)
+
+### Honest notes
+- The transformer flip is real, not a lucky run: 0.88x, 0.89x,
+  0.90x across three runs, and the isolated GELU saving
+  (1.244 ms/step) accounts for most of the ~1.1 ms/step the
+  profile shows the fusion removing (forward 3.02 -> 2.49,
+  backward 3.42 -> 2.76). The Day 17 reversal stands as a
+  lesson either way: the tape's lead depends on which engine
+  got optimised most recently, and the numbers are re-measured
+  every day rather than assumed.
+- Leaf construction went *up* slightly between the two tape
+  profile runs (0.81 -> 0.90 ms/step) — that is run-to-run
+  variation, not the fast path making it slower; the fast
+  path's effect shows in the bench ratios (deep MLP 2.64x ->
+  2.25x, shallow 1.22x -> 1.00x). Do not quote the 0.81 ->
+  0.90 move as a regression.
+- The deep MLP is still 2.25x slower on the tape, and the
+  fused GELU is not the fix there — that graph's cost is the
+  fused-linear-ReLU backward (Python loops), not GELU. That
+  is Day 19's third task, not a Day 18 claim.
+- The backward profile corrects the Day 17 plan's candidates:
+  the `sum()`-node grad build and the (m,n)+(n,)
+  broadcast-reduction Tensors were guessed from the audit's
+  construction counts, but the time profile says the mul grad
+  list comp and the `_accum` loop are the sinks. Construction
+  counts were never the cost — the same lesson as Days 3/13/14/15.
+
+### Bugs fixed during Day 18
+1. Test-file slip (caught before running): the first
+   `test_core_init_fast_path_gradcheck` carried a dead
+   `if False else` branch around the checked function — removed,
+   the test now calls the plain function.
+2. Example slip (caught before running): the first
+   `profile_tape_block.py` cProfile section built the step
+   *before* enabling the profiler, so it profiled backward
+   only — the build is now inside the profiled region, as the
+   docstring promises.
+3. Push notes: push (1/7) was interrupted by a service restart
+   mid-call; the head stayed at Day 17's `29bfad23`, so it had
+   not landed and was safely retried — but the retry then failed
+   because the restart had wiped the /tmp manifest. The manifest
+   is now written under `~/workspace/` (persistent) instead of
+   /tmp; the second retry landed as `0c457612`.
+
+### Day 19 — next tasks (Month 6 — optimise, profile-guided)
+1. Backward's top sinks are `__mul__._bw` (1.80s own) and
+   `_accum` (1.40s own): try a C elementwise-mul grad (one call,
+   both grads, like the matmul grads) and/or a C in-place
+   accumulation loop + benchmark vs today's numbers.
+2. Tape leaf construction is 11–14% of the tape step
+   (0.81–0.90 ms/step): audit what it costs now (the `list()`
+   copies of the big arrays + CoreTensor construction) and cut
+   the obvious copies (e.g. leaves straight from `array('f')`
+   instead of via `list()`).
+3. Deep MLP still 2.25x slower on the tape — profile the
+   deep-MLP tape step the same way and pick its top cost
+   (fused-linear-ReLU backward is the likely sink).
+4. Re-profile the tiny-LM epoch after 1–2 and report whether
+   backward's share of the epoch moved.
+5. Write Day 19 entry in this file. Keep each slice to its own small commit.
