@@ -76,12 +76,15 @@ checkpoint callback) for full working versions.
 ## Performance (Month 6 — measured, not claimed)
 
 Optimisation is profile-guided: `examples/profile_train_step.py`
-(cProfile + a wall-clock phase split) and
-`examples/audit_tensor_churn.py` (Tensor constructions per epoch)
-decide what gets optimised, and every number below was measured
-on this VM (Python 3.12.3, gcc 13.3) — rerun the scripts to
-reproduce them. Run-to-run times move on a shared VM; the
-in-process A/B numbers are the controlled ones.
+(cProfile + a wall-clock phase split),
+`examples/profile_backward.py` (backward alone, per-batch
+timers), `examples/profile_tape_block.py` (the tape step's
+phases + record census), and `examples/audit_tensor_churn.py`
+(Tensor constructions per epoch) decide what gets optimised, and
+every number below was measured on this VM (Python 3.12.3,
+gcc 13.3) — rerun the scripts to reproduce them. Run-to-run
+times move on a shared VM; the in-process A/B numbers are the
+controlled ones.
 
 - **Scalar fast path** (Day 15): a Python number as an operand no
   longer goes through a throwaway Tensor + broadcast list.
@@ -111,21 +114,45 @@ in-process A/B numbers are the controlled ones.
   Day 13: 32.58s (backward 67.7%); Day 15: 28.35s (backward
   67.1%); Day 16: 14.42s (backward 33.3%); Day 17: **6.57s**
   (forward 2.42s, backward 4.15s) — the C `matmul_t` forward cut
-  forward 9.62s -> 2.42s and the fast path cut the rest. Backward
-  is two-thirds of the epoch again, which is where Month 6 aims
-  next.
-- **Tape vs Tensor** (Day 17, `examples/bench_tape_transformer.py`
-  + a re-run of `examples/bench_tape_vs_tensor.py`): the tape
-  *can* run a TransformerBlock now (softmax / layer_norm / tanh /
-  transpose added), but it is **slower** than the Tensor engine on
-  it — 1.50–1.66x on a 1-block TinyGPT (36 records/step), and the
-  MLP ratios flipped too (shallow 1.22x, deep 2.41x, where Day 16
-  measured 0.51x / 0.56–0.66x). The Tensor engine's Day 17 C
-  forward + fast path made it 3–4x faster on these graphs while
-  the tape barely moved, so the tape's Day 15–16 win was a win
-  over a slow Tensor engine, not over the engine as it stands now.
-  Both engines still reach the same final loss on every graph
-  (gap 0.0000).
+  forward 9.62s -> 2.42s and the fast path cut the rest. Day 18
+  re-measured with per-phase timers
+  (`examples/profile_backward.py`): forward 2.37s, backward
+  3.67s (54.8%), clip+step 0.67s, epoch 6.71s. Backward's top
+  sink is now `__mul__._bw` (1.80s own, 3,216 calls — the Python
+  list comp that builds the elementwise grad product), then
+  `_accum` (1.40s own, 67,887 calls — the Python in-place `+=`
+  loop). `matmul_t._bw` is only 0.024s own now (the C grads did
+  their job); `sum._bw` does not make the top 18, and the
+  broadcast reductions inside `_reduce_grad` (0.65s cumulative)
+  are not the top sink either — the Day 16/17 candidates were
+  wrong, the mul grad and the accumulation loop are the Day 19
+  lead.
+- **`CoreTensor.__init__` fast path** (Day 18): the same
+  treatment as Tensor's Day 17 fast path — flat lists and
+  `array('f')` go straight to the C array constructor, and every
+  op output (built from `array('f')`) skips the float loop too.
+  The tape rebuilds ~11 leaves per step, so this is its cheapest
+  win; leaf construction is still 0.81–0.90 ms/step (11–14% of
+  the tape step), measured in `examples/profile_tape_block.py`.
+- **Fused tape GELU** (Day 18): the composed GELU was 9 records
+  and 24.1% of a tape TransformerBlock step (measured in
+  `examples/profile_tape_block.py` before the change). One fused
+  record (`OP_GELU`, analytic derivative from the saved tanh):
+  1.795 ms -> **0.550 ms** in isolation (0.31x, saves
+  1.244 ms/step); records per step 36 -> 28.
+- **Tape vs Tensor** (Day 18, `examples/bench_tape_transformer.py`
+  + `examples/bench_tape_vs_tensor.py`): the verdict flips back —
+  the tape is **faster** than the Tensor engine on the 1-block
+  TinyGPT again, **0.88–0.90x across three runs** (tape 6.05–6.10
+  ms/step vs Tensor 6.78–6.87 ms/step; Day 17: 1.50–1.66x). The
+  shallow MLP is now even (1.00x, was 1.22x); the deep MLP
+  improved to 2.25x (was 2.41x Day 17, 2.64x this morning) but
+  is still slower — it uses fused linear+ReLU, not GELU, so the
+  fused GELU does not help it. Both engines still reach the same
+  final loss on every graph (gap 0.0000). The Day 17 reversal
+  stands as a lesson: the tape's lead depends on which engine
+  got optimised most recently, and the numbers are re-measured
+  every day rather than assumed.
 - **C core** (Day 3, 13, 14, 16): tiled matmul ~700–1000x the
   naive Python loop; fused SGD step ~18–24x the Python loop.
   Both are narrow wins — the step is a tiny slice of an epoch —
