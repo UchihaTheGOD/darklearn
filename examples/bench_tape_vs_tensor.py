@@ -115,10 +115,10 @@ def train_tape(xs, ys, w1, b1, w2, b2):
         # tape cannot be reused on the next (one backward per tape).
         x = CoreTensor(_flat(xs), shape=(64, 2))
         neg_y = CoreTensor(ys, shape=(64, 1)) * -1.0
-        w1t = tape.leaf(list(W1), shape=(8, 2))
-        b1t = tape.leaf(list(B1), shape=(8,))
-        w2t = tape.leaf(list(W2), shape=(8, 1))
-        b2t = tape.leaf(list(B2), shape=(1,))
+        w1t = tape.leaf(W1, shape=(8, 2))
+        b1t = tape.leaf(B1, shape=(8,))
+        w2t = tape.leaf(W2, shape=(8, 1))
+        b2t = tape.leaf(B2, shape=(1,))
         h = fused_linear_relu(x, w1t, b1t)
         pred = h @ w2t + b2t
         diff = pred + neg_y
@@ -191,13 +191,13 @@ def train_tape_deep(xs, ys, w1, b1, w2, b2, w3, b3, lr=DEEP_LR):
     def loss_for(tape):
         x = CoreTensor(_flat(xs), shape=(64, 2))
         y = CoreTensor(ys, shape=(64, 1))
-        w1t = tape.leaf(list(W1), shape=(16, 2))
-        b1t = tape.leaf(list(B1), shape=(16,))
-        w2t = tape.leaf(list(W2), shape=(16, 16))
-        b2t = tape.leaf(list(B2), shape=(16,))
-        w3t = tape.leaf(list(W3), shape=(16, 1))  # Linear stores
+        w1t = tape.leaf(W1, shape=(16, 2))
+        b1t = tape.leaf(B1, shape=(16,))
+        w2t = tape.leaf(W2, shape=(16, 16))
+        b2t = tape.leaf(B2, shape=(16,))
+        w3t = tape.leaf(W3, shape=(16, 1))  # Linear stores
         # (1, 16); a single row transposes to the same flat list.
-        b3t = tape.leaf(list(B3), shape=(1,))
+        b3t = tape.leaf(B3, shape=(1,))
         h1 = fused_linear_relu(x, w1t, b1t)
         h2 = fused_linear_relu(h1, w2t, b2t)
         pred = h2 @ w3t + b3t

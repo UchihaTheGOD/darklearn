@@ -531,7 +531,16 @@ class Tape:
         self.pool = BufferPool()
 
     def leaf(self, data, shape=None):
-        """Create a tracked leaf value on this tape."""
+        """Create a tracked leaf value on this tape.
+
+        Pass an ``array('f')`` directly when you have one: the leaf
+        copies it in C (``array('f', data)``), while ``list(array)``
+        first builds one Python float per element and then converts
+        back — at emb size (6,144) that is ~292 us vs ~35 us per
+        leaf (Day 19 audit). A plain list is copied the same way
+        either way; the leaf always owns its own copy, so mutating
+        the source afterwards never changes the leaf.
+        """
         t = CoreTensor(data, shape, requires_grad=True, tape=self,
                        idx=len(self.values))
         self.values.append(t)

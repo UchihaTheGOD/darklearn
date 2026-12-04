@@ -207,6 +207,45 @@ def test_tape_accum_uses_c_path():
     print("test_tape_accum_uses_c_path OK")
 
 
+# -- tape leaf construction (slice 3) -----------------------------------
+
+def test_leaf_from_array_matches_list():
+    # A leaf built straight from an array('f') holds the same values
+    # and trains to the same grads as one built from the equivalent
+    # list — the array path only skips the list() conversion.
+    from darklearn.darkcore import CoreTensor, Tape
+    arr = array("f", [1.0, -2.0, 3.0, 0.5])
+    lst = [1.0, -2.0, 3.0, 0.5]
+
+    def run(data):
+        tape = Tape()
+        a = tape.leaf(data, shape=(4,))
+        b = tape.leaf([2.0, 1.0, -1.0, 4.0], shape=(4,))
+        loss = ((a * b) + a).sum()
+        loss.backward()
+        return list(a.grad), list(b.grad)
+
+    ga_arr, gb_arr = run(arr)
+    ga_lst, gb_lst = run(lst)
+    _close(ga_arr, ga_lst)
+    _close(gb_arr, gb_lst)
+    _close(ga_arr, [3.0, 2.0, 0.0, 5.0])  # b + 1 elementwise
+    print("test_leaf_from_array_matches_list OK")
+
+
+def test_leaf_array_not_aliased():
+    # The leaf owns its copy: mutating the source array after the
+    # leaf is built (what the optimizer does to its weights every
+    # step) must not change the leaf's values.
+    from darklearn.darkcore import Tape
+    src = array("f", [1.0, 2.0, 3.0])
+    tape = Tape()
+    leaf = tape.leaf(src, shape=(3,))
+    src[0] = 99.0
+    assert leaf.tolist() == [1.0, 2.0, 3.0], leaf.tolist()
+    print("test_leaf_array_not_aliased OK")
+
+
 if __name__ == "__main__":
     tests = [v for k, v in sorted(globals().items())
              if k.startswith("test_")]

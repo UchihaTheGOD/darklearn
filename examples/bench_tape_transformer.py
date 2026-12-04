@@ -236,17 +236,17 @@ def train_tape(A, ids, targets, vocab):
 
     def loss_for(tape):
         leaves = {
-            "emb": tape.leaf(list(A["emb"]), shape=(vocab, D_MODEL)),
-            "wq": tape.leaf(list(A["wq"]), shape=(D_MODEL, D_MODEL)),
-            "wk": tape.leaf(list(A["wk"]), shape=(D_MODEL, D_MODEL)),
-            "wv": tape.leaf(list(A["wv"]), shape=(D_MODEL, D_MODEL)),
-            "wo": tape.leaf(list(A["wo"]), shape=(D_MODEL, D_MODEL)),
-            "w1": tape.leaf(list(A["w1"]), shape=(D_MODEL, 4 * D_MODEL)),
-            "b1": tape.leaf(list(A["b1"]), shape=(4 * D_MODEL,)),
-            "w2": tape.leaf(list(A["w2"]), shape=(4 * D_MODEL, D_MODEL)),
-            "b2": tape.leaf(list(A["b2"]), shape=(D_MODEL,)),
-            "wh": tape.leaf(list(A["wh"]), shape=(D_MODEL, vocab)),
-            "bh": tape.leaf(list(A["bh"]), shape=(vocab,)),
+            "emb": tape.leaf(A["emb"], shape=(vocab, D_MODEL)),
+            "wq": tape.leaf(A["wq"], shape=(D_MODEL, D_MODEL)),
+            "wk": tape.leaf(A["wk"], shape=(D_MODEL, D_MODEL)),
+            "wv": tape.leaf(A["wv"], shape=(D_MODEL, D_MODEL)),
+            "wo": tape.leaf(A["wo"], shape=(D_MODEL, D_MODEL)),
+            "w1": tape.leaf(A["w1"], shape=(D_MODEL, 4 * D_MODEL)),
+            "b1": tape.leaf(A["b1"], shape=(4 * D_MODEL,)),
+            "w2": tape.leaf(A["w2"], shape=(4 * D_MODEL, D_MODEL)),
+            "b2": tape.leaf(A["b2"], shape=(D_MODEL,)),
+            "wh": tape.leaf(A["wh"], shape=(D_MODEL, vocab)),
+            "bh": tape.leaf(A["bh"], shape=(vocab,)),
         }
         # Fresh constants per tape: a CoreTensor registered on one
         # tape cannot be reused on the next.
@@ -288,16 +288,16 @@ def check_tape_causal(A, ids, vocab):
     def run(seq):
         tape = Tape()
         leaves = {
-            "wq": tape.leaf(list(A["wq"]), shape=(D_MODEL, D_MODEL)),
-            "wk": tape.leaf(list(A["wk"]), shape=(D_MODEL, D_MODEL)),
-            "wv": tape.leaf(list(A["wv"]), shape=(D_MODEL, D_MODEL)),
-            "wo": tape.leaf(list(A["wo"]), shape=(D_MODEL, D_MODEL)),
-            "w1": tape.leaf(list(A["w1"]), shape=(D_MODEL, 4 * D_MODEL)),
-            "b1": tape.leaf(list(A["b1"]), shape=(4 * D_MODEL,)),
-            "w2": tape.leaf(list(A["w2"]), shape=(4 * D_MODEL, D_MODEL)),
-            "b2": tape.leaf(list(A["b2"]), shape=(D_MODEL,)),
+            "wq": tape.leaf(A["wq"], shape=(D_MODEL, D_MODEL)),
+            "wk": tape.leaf(A["wk"], shape=(D_MODEL, D_MODEL)),
+            "wv": tape.leaf(A["wv"], shape=(D_MODEL, D_MODEL)),
+            "wo": tape.leaf(A["wo"], shape=(D_MODEL, D_MODEL)),
+            "w1": tape.leaf(A["w1"], shape=(D_MODEL, 4 * D_MODEL)),
+            "b1": tape.leaf(A["b1"], shape=(4 * D_MODEL,)),
+            "w2": tape.leaf(A["w2"], shape=(4 * D_MODEL, D_MODEL)),
+            "b2": tape.leaf(A["b2"], shape=(D_MODEL,)),
         }
-        emb = tape.leaf(list(A["emb"]), shape=(vocab, D_MODEL))
+        emb = tape.leaf(A["emb"], shape=(vocab, D_MODEL))
         pos = CoreTensor([0.0] * (SEQ_LEN * D_MODEL),
                          shape=(SEQ_LEN, D_MODEL))
         mask = CoreTensor(_causal_mask(SEQ_LEN),
