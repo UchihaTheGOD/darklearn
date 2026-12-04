@@ -117,42 +117,82 @@ controlled ones.
   forward 9.62s -> 2.42s and the fast path cut the rest. Day 18
   re-measured with per-phase timers
   (`examples/profile_backward.py`): forward 2.37s, backward
-  3.67s (54.8%), clip+step 0.67s, epoch 6.71s. Backward's top
-  sink is now `__mul__._bw` (1.80s own, 3,216 calls — the Python
-  list comp that builds the elementwise grad product), then
-  `_accum` (1.40s own, 67,887 calls — the Python in-place `+=`
-  loop). `matmul_t._bw` is only 0.024s own now (the C grads did
-  their job); `sum._bw` does not make the top 18, and the
-  broadcast reductions inside `_reduce_grad` (0.65s cumulative)
-  are not the top sink either — the Day 16/17 candidates were
-  wrong, the mul grad and the accumulation loop are the Day 19
-  lead.
+  3.67s (54.8%), clip+step 0.67s, epoch 6.71s. **Correction
+  (Day 19):** the Day 18 note named the top sink `__mul__._bw`
+  (1.80s own, 3,216 calls) — that was a mislabel. Every backward
+  closure is literally named `_bw`, so the profiler line is the
+  only identifier, and the line was mapped to the wrong op: the
+  3,216-call sink is `__matmul__._bw`, the plain `@` backward
+  (SDPA's `weights @ v` and the MHA out-projection's
+  `head @ W_out-block`, 8 per window). The mul backward was
+  ~0.44s cumulative all along. Day 19 re-measured after the C
+  mul grads + C accumulation: epoch **5.16s**
+  (`profile_backward.py`: forward 2.30s, backward 2.21s,
+  42.8%, clip+step 0.65s) and **5.33s**
+  (`profile_train_step.py`: forward 2.17s, backward+clip+step
+  3.16s, 59.3%). `matmul_t._bw` is only 0.024s own now (the C
+  grads did their job); `sum._bw` does not make the top 18, and
+  the broadcast reductions inside `_reduce_grad` (0.65s
+  cumulative) are not the top sink either.
+- **C elementwise-mul grads** (Day 19): one C call for both grads
+  of a same-shape `a * b` backward (`mul_grads`: G * B and G * A).
+  `bench_backward.py`: 1.7–1.9x per mul call vs the Python list
+  comps. Honest scope: this was built for a sink that turned out
+  to be mislabeled (see the correction above) — the mul backward
+  is ~0.44s of the epoch, so the epoch effect is small.
+- **C in-place accumulation** (Day 19): the `+=` loop in
+  `Tensor._accum` and `Tape._accum` goes through one C call
+  (`accum`: dst[i] += src[i]). `bench_backward.py`: 142x at
+  n=512 up to 768x at n=16384 vs the Python loop — and this one
+  is the real epoch win: `_accum` 1.40s -> **0.10s** own over
+  67,887 calls, backward 3.67s -> 2.21s. The new top sink is the
+  plain `__matmul__` backward (1.71s own, 3,216 calls, Python
+  triple loops) — the Day 20 lead, with the fused
+  linear+ReLU backward below.
+- **Tape leaves from `array('f')`** (Day 19): leaves built
+  straight from the optimizer's arrays instead of via `list()`
+  (which materialises one Python float per element, then converts
+  back). Tape-block leaf phase 0.90 -> **0.14 ms/step**; the
+  transformer ratio improves to 0.85–0.89x.
+- **Deep-MLP tape profile** (Day 19,
+  `examples/profile_tape_deep_mlp.py`): backward is **94.8%** of
+  the deep-MLP tape step (2.60 of 2.74 ms/step); forward is only
+  0.10 ms. One fused linear+ReLU layer in isolation: forward
+  0.165 ms, backward **2.44 ms** — the composed form
+  (matmul + add + ReLU) is 0.53 + 0.61 ms, so the fused op is
+  2.28x *slower* than the composition. The fused op's backward
+  still runs its two matmuls through Python `matmul_rows_into`
+  (row-list building + `sum(map(mul, ...))` per dot), while the
+  plain matmul op got C grads on Day 14 — that is the Day 20
+  lead, not a Day 19 claim.
 - **`CoreTensor.__init__` fast path** (Day 18): the same
   treatment as Tensor's Day 17 fast path — flat lists and
   `array('f')` go straight to the C array constructor, and every
   op output (built from `array('f')`) skips the float loop too.
   The tape rebuilds ~11 leaves per step, so this is its cheapest
-  win; leaf construction is still 0.81–0.90 ms/step (11–14% of
-  the tape step), measured in `examples/profile_tape_block.py`.
+  win; leaf construction was 0.81–0.90 ms/step (11–14% of the
+  tape step) on Day 18, and Day 19's array-direct leaves cut it
+  to **0.14 ms/step** (2.5%), measured in
+  `examples/profile_tape_block.py`.
 - **Fused tape GELU** (Day 18): the composed GELU was 9 records
   and 24.1% of a tape TransformerBlock step (measured in
   `examples/profile_tape_block.py` before the change). One fused
   record (`OP_GELU`, analytic derivative from the saved tanh):
   1.795 ms -> **0.550 ms** in isolation (0.31x, saves
   1.244 ms/step); records per step 36 -> 28.
-- **Tape vs Tensor** (Day 18, `examples/bench_tape_transformer.py`
-  + `examples/bench_tape_vs_tensor.py`): the verdict flips back —
-  the tape is **faster** than the Tensor engine on the 1-block
-  TinyGPT again, **0.88–0.90x across three runs** (tape 6.05–6.10
-  ms/step vs Tensor 6.78–6.87 ms/step; Day 17: 1.50–1.66x). The
-  shallow MLP is now even (1.00x, was 1.22x); the deep MLP
-  improved to 2.25x (was 2.41x Day 17, 2.64x this morning) but
-  is still slower — it uses fused linear+ReLU, not GELU, so the
-  fused GELU does not help it. Both engines still reach the same
-  final loss on every graph (gap 0.0000). The Day 17 reversal
-  stands as a lesson: the tape's lead depends on which engine
-  got optimised most recently, and the numbers are re-measured
-  every day rather than assumed.
+- **Tape vs Tensor** (Day 19, `examples/bench_tape_transformer.py`
+  + `examples/bench_tape_vs_tensor.py`): the tape is still faster
+  than the Tensor engine on the 1-block TinyGPT, **0.85–0.89x
+  across two runs** (tape 5.20 ms/step vs Tensor 6.11 ms/step;
+  Day 18: 0.88–0.90x). The shallow MLP is 0.94–1.07x (Day 18:
+  1.00x); the deep MLP is 2.35–2.52x (Day 18: 2.25x) — the leaf
+  fix did not move it outside noise, because the deep step's cost
+  is its fused-linear-ReLU backward (94.8% of the step), not
+  leaves. Both engines still reach the same final loss on every
+  graph (gap 0.0000). The Day 17 reversal stands as a lesson:
+  the tape's lead depends on which engine got optimised most
+  recently, and the numbers are re-measured every day rather
+  than assumed.
 - **C core** (Day 3, 13, 14, 16): tiled matmul ~700–1000x the
   naive Python loop; fused SGD step ~18–24x the Python loop.
   Both are narrow wins — the step is a tiny slice of an epoch —
