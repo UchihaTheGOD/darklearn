@@ -75,6 +75,23 @@ def _time_matmul_t(m, k, n, reps):
     return (time.perf_counter() - t0) / reps * 1000.0
 
 
+def _time_mul(m, n, reps):
+    """Forward + backward of ``a * b`` summed, ms per call.
+
+    Same-shape elementwise mul — the case the Day 19 C kernel
+    (``mul_grads``: G * B and G * A in one call) covers. The
+    broadcast cases keep the Python path.
+    """
+    a = Tensor.randn((m, n), seed=0, requires_grad=True)
+    b = Tensor.randn((m, n), seed=1, requires_grad=True)
+    t0 = time.perf_counter()
+    for _ in range(reps):
+        a.zero_grad()
+        b.zero_grad()
+        (a * b).sum().backward()
+    return (time.perf_counter() - t0) / reps * 1000.0
+
+
 def _time_backward(m, k, n, reps):
     a_data = Tensor.randn((m, k), seed=0).tolist()
     b_data = Tensor.randn((m, k), seed=1).tolist()
@@ -164,6 +181,28 @@ def main():
         finally:
             tensor_mod._C_AVAILABLE = True
         print(f"  ({m},{k})@({n},{k}).T: {ms_c:>9.2f} {ms_py:>9.2f} "
+              f"{ms_py / ms_c:>7.2f}x")
+
+    # Elementwise mul forward+backward: C grads vs the Python list
+    # comps. The (8, 64) shape is the GELU width in the tiny-LM
+    # epoch, whose __mul__._bw the Day 18 profile made the top sink
+    # (1.80s own over 3,216 calls).
+    print("\nelementwise mul forward+backward (ms/call, C vs Python):")
+    print(f"  {'shape':>18} {'C':>9} {'Python':>9} {'speedup':>8}")
+    for (m, n), reps in [((8, 64), 100), ((32, 32), 100),
+                         ((64, 64), 50)]:
+        if not dc.C_AVAILABLE:
+            print("  C core not built — Python numbers only")
+            ms_py = _time_mul(m, n, reps)
+            print(f"  ({m},{n}): {ms_py:>9.2f} (Python only)")
+            continue
+        ms_c = _time_mul(m, n, reps)
+        tensor_mod._C_AVAILABLE = False  # force the Python list comps
+        try:
+            ms_py = _time_mul(m, n, reps)
+        finally:
+            tensor_mod._C_AVAILABLE = True
+        print(f"  ({m},{n}): {ms_c:>9.2f} {ms_py:>9.2f} "
               f"{ms_py / ms_c:>7.2f}x")
     print("OK — backward benchmark complete.")
 

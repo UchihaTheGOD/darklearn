@@ -346,6 +346,30 @@ def matmul_t_grads_c(g, a, b, m: int, k: int, n: int):
     return ga, gb
 
 
+def mul_grads_c(g, a, b, n: int):
+    """Both elementwise-mul grads for ``C = A * B`` via the C core.
+
+    ``g`` is the upstream grad, ``a`` and ``b`` the two operands —
+    all three the same shape, ``n`` elements, flat row-major.
+    Returns ``(grad_a, grad_b)`` as ``array('f')``:
+    ``grad_a = g * b``, ``grad_b = g * a``. One Python->C crossing
+    for both grads, computed in double and stored as float32 —
+    matches ``Tensor.__mul__._bw``'s Python list comps to float32
+    rounding. Raises if C is unavailable. The broadcast cases keep
+    the Python path (the caller only uses this kernel when both
+    operands have the same shape as the output).
+    """
+    if not C_AVAILABLE:
+        raise RuntimeError("C core not built — run scripts/build_c.py, "
+                           "or use the pure-Python mul backward instead")
+    raw_ga, raw_gb = _C.mul_grads(g, a, b, n)
+    ga = array("f")
+    ga.frombytes(raw_ga)
+    gb = array("f")
+    gb.frombytes(raw_gb)
+    return ga, gb
+
+
 def matmul(a, b, m: int, k: int, n: int, block: int = DEFAULT_BLOCK):
     """DarkCore's default matmul: C tiled kernel when built, else rows.
 
@@ -1323,6 +1347,7 @@ __all__ = [
     "BufferPool", "Tape", "CoreTensor",
     "matmul_tiled", "matmul_tiled_into", "matmul_rows", "matmul_rows_into",
     "matmul_c", "matmul", "matmul_t_c", "matmul_grads_c", "matmul_t_grads_c",
+    "mul_grads_c",
     "fused_linear_relu_raw", "fused_linear_relu_c", "fused_linear_relu",
     "fused_sgd_step", "fused_sgd_step_py", "fused_sgd_step_c",
 ]

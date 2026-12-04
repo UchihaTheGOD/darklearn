@@ -5,7 +5,9 @@
  * the two matmuls a tape backward needs for C = A @ B (G @ B.T and
  * A.T @ G, in one call) — plus the same pair for C = A @ B.T
  * (``matmul_t_grads``), which ``Tensor.matmul_t``'s backward uses,
- * and the ``matmul_t`` forward itself (A @ B.T, no transposed copy).
+ * and the ``matmul_t`` forward itself (A @ B.T, no transposed copy),
+ * plus the two elementwise products a mul backward needs
+ * (``mul_grads``: G * B and G * A in one call).
  * No external libraries, only the C stdlib and the CPython C API.
  *
  * Inputs/outputs cross the boundary as raw float32 bytes: the Python
@@ -356,6 +358,85 @@ darkcore_matmul_t_grads(PyObject *self, PyObject *args)
     return res;
 }
 
+/* --- elementwise mul grads -------------------------------------------- */
+/* mul_grads(g, a, b, n) -> (grad_a_bytes, grad_b_bytes)
+ * The two elementwise products a ``Tensor.__mul__`` backward needs
+ * for C = A * B (same shape, n elements), given the upstream grad G:
+ *   grad_a = G * B, grad_b = G * A
+ * One call for both grads — Day 18's profile made ``__mul__._bw``
+ * the top cProfile sink of a tiny-LM epoch (1.80s own over 3,216
+ * calls, the Python list comps building the two grad products).
+ * Each product is a single float multiply, computed in double and
+ * stored as float32 — the same rounding as the Python list comps
+ * (``float(gv) * bv`` in double, then into ``array('f')``).
+ * Zero-size inputs return empty bytes. The broadcast cases keep the
+ * Python path: the caller only uses this kernel when both operands
+ * have the same shape as the output.
+ */
+static PyObject *
+darkcore_mul_grads(PyObject *self, PyObject *args)
+{
+    PyObject *g_obj, *a_obj, *b_obj;
+    Py_ssize_t n;
+    if (!PyArg_ParseTuple(args, "OOOn", &g_obj, &a_obj, &b_obj, &n))
+        return NULL;
+    if (n < 0) {
+        PyErr_SetString(PyExc_ValueError, "n must be >= 0");
+        return NULL;
+    }
+
+    Py_buffer g_buf, a_buf, b_buf;
+    if (get_float_buffer(g_obj, &g_buf, "g") < 0) return NULL;
+    if (get_float_buffer(a_obj, &a_buf, "a") < 0) {
+        PyBuffer_Release(&g_buf);
+        return NULL;
+    }
+    if (get_float_buffer(b_obj, &b_buf, "b") < 0) {
+        PyBuffer_Release(&g_buf);
+        PyBuffer_Release(&a_buf);
+        return NULL;
+    }
+    if (check_len(&g_buf, n, "g") < 0 ||
+        check_len(&a_buf, n, "a") < 0 ||
+        check_len(&b_buf, n, "b") < 0) {
+        PyBuffer_Release(&g_buf);
+        PyBuffer_Release(&a_buf);
+        PyBuffer_Release(&b_buf);
+        return NULL;
+    }
+
+    PyObject *ga_out = PyBytes_FromStringAndSize(
+        NULL, n * (Py_ssize_t)sizeof(float));
+    PyObject *gb_out = PyBytes_FromStringAndSize(
+        NULL, n * (Py_ssize_t)sizeof(float));
+    if (ga_out == NULL || gb_out == NULL) {
+        Py_XDECREF(ga_out);
+        Py_XDECREF(gb_out);
+        PyBuffer_Release(&g_buf);
+        PyBuffer_Release(&a_buf);
+        PyBuffer_Release(&b_buf);
+        return NULL;
+    }
+    float *g = (float *)g_buf.buf;
+    float *a = (float *)a_buf.buf;
+    float *b = (float *)b_buf.buf;
+    float *ga = (float *)PyBytes_AS_STRING(ga_out);
+    float *gb = (float *)PyBytes_AS_STRING(gb_out);
+
+    for (Py_ssize_t i = 0; i < n; i++) {
+        ga[i] = (float)((double)g[i] * (double)b[i]);
+        gb[i] = (float)((double)g[i] * (double)a[i]);
+    }
+
+    PyBuffer_Release(&g_buf);
+    PyBuffer_Release(&a_buf);
+    PyBuffer_Release(&b_buf);
+    PyObject *res = PyTuple_Pack(2, ga_out, gb_out);
+    Py_DECREF(ga_out);
+    Py_DECREF(gb_out);
+    return res;
+}
+
 /* --- fused linear + relu ---------------------------------------------- */
 /* fused_linear_relu(x, w, b, batch, in_f, out_f) -> (out_bytes, mask_bytes)
  * x: (batch, in_f), w: (out_f, in_f), b: (out_f,).
@@ -550,6 +631,9 @@ static PyMethodDef DarkcoreMethods[] = {
     {"matmul_t_grads", darkcore_matmul_t_grads, METH_VARARGS,
      "matmul_t_grads(g, a, b, m, k, n) -> (bytes, bytes): "
      "grad_a = G @ B, grad_b = G.T @ A for a matmul_t backward."},
+    {"mul_grads", darkcore_mul_grads, METH_VARARGS,
+     "mul_grads(g, a, b, n) -> (bytes, bytes): "
+     "grad_a = G * B, grad_b = G * A for a same-shape mul backward."},
     {"fused_linear_relu", darkcore_fused_linear_relu, METH_VARARGS,
      "fused_linear_relu(x, w, b, batch, in_f, out_f) -> (bytes, bytes)."},
     {"fused_sgd", darkcore_fused_sgd, METH_VARARGS,

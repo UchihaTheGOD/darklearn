@@ -24,10 +24,12 @@ try:
     from .darkcore import C_AVAILABLE as _C_AVAILABLE
     from .darkcore import matmul_t_c as _matmul_t_c
     from .darkcore import matmul_t_grads_c as _matmul_t_grads_c
+    from .darkcore import mul_grads_c as _mul_grads_c
 except Exception:  # pragma: no cover - C core missing / old build
     _C_AVAILABLE = False
     _matmul_t_c = None
     _matmul_t_grads_c = None
+    _mul_grads_c = None
 
 Number = Union[int, float]
 
@@ -419,6 +421,26 @@ class Tensor:
             if out.grad is None:
                 return
             g = out.grad
+            if _C_AVAILABLE and self.shape == other.shape:
+                # Day 19: one C call for both grads (grad_a = G * B,
+                # grad_b = G * A) — the Day 18 profile made this
+                # backward the top cProfile sink of a tiny-LM epoch
+                # (1.80s own over 3,216 calls, the two Python list
+                # comps). The operands' raw arrays are the same
+                # values the broadcast lists hold when the shapes
+                # already match, so no expansion list is built.
+                # The broadcast cases keep the Python path below.
+                ga_raw, gb_raw = _mul_grads_c(
+                    g._data, self._data, other._data, out.numel)
+                if self.requires_grad:
+                    ga = Tensor(ga_raw, shape=self.shape)
+                    self._accum(self._reduce_grad(ga, self.shape),
+                                _shared=True)
+                if other.requires_grad:
+                    gb = Tensor(gb_raw, shape=other.shape)
+                    other._accum(self._reduce_grad(gb, other.shape),
+                                 _shared=True)
+                return
             if self.requires_grad:
                 ga = Tensor([float(gv) * bv for gv, bv in zip(g._data, b_flat)],
                             shape=shape)
