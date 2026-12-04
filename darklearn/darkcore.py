@@ -370,6 +370,24 @@ def mul_grads_c(g, a, b, n: int):
     return ga, gb
 
 
+def accum_into_c(dst, src):
+    """In-place ``dst[i] += src[i]`` via the C core.
+
+    ``dst`` and ``src`` are ``array('f')`` of the same length
+    (grad buffers — the stored grad and the new grad). One
+    Python->C crossing, computed in double and stored as float32
+    — matches the Python ``arr[i] += x`` loop bit-for-bit. The C
+    path for the accumulation loop in ``Tensor._accum`` and
+    ``Tape._accum`` (Day 18's profile: ``_accum`` 1.40s own over
+    67,887 calls per tiny-LM epoch). Raises if C is unavailable.
+    """
+    if not C_AVAILABLE:
+        raise RuntimeError("C core not built — run scripts/build_c.py, "
+                           "or use the pure-Python accumulation loop "
+                           "instead")
+    _C.accum(dst, src)
+
+
 def matmul(a, b, m: int, k: int, n: int, block: int = DEFAULT_BLOCK):
     """DarkCore's default matmul: C tiled kernel when built, else rows.
 
@@ -545,8 +563,16 @@ class Tape:
         if cur is None:
             self.grads[idx] = array("f", g)
         else:
-            for i in range(len(cur)):
-                cur[i] += g[i]
+            # Day 19: the in-place loop goes through the C kernel
+            # when built (same values, bit-for-bit — double add,
+            # float32 store, like the Python loop). ``g`` is always
+            # an array('f') here (pool buffers and C grads); a list
+            # keeps the Python loop.
+            if C_AVAILABLE and isinstance(g, array):
+                accum_into_c(cur, g)
+            else:
+                for i in range(len(cur)):
+                    cur[i] += g[i]
 
     def backward(self, out) -> None:
         """Reverse-mode autodiff from scalar ``out`` — one reverse loop.
@@ -1347,7 +1373,7 @@ __all__ = [
     "BufferPool", "Tape", "CoreTensor",
     "matmul_tiled", "matmul_tiled_into", "matmul_rows", "matmul_rows_into",
     "matmul_c", "matmul", "matmul_t_c", "matmul_grads_c", "matmul_t_grads_c",
-    "mul_grads_c",
+    "mul_grads_c", "accum_into_c",
     "fused_linear_relu_raw", "fused_linear_relu_c", "fused_linear_relu",
     "fused_sgd_step", "fused_sgd_step_py", "fused_sgd_step_c",
 ]

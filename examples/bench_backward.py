@@ -92,6 +92,24 @@ def _time_mul(m, n, reps):
     return (time.perf_counter() - t0) / reps * 1000.0
 
 
+def _time_accum(n, reps):
+    """Repeated ``Tensor._accum`` into an existing grad, ms per call.
+
+    The Day 19 C kernel (``accum``: dst[i] += src[i] in one call)
+    vs the Python ``+=`` loop — the Day 18 profile made ``_accum``
+    the second cProfile sink of a tiny-LM epoch (1.40s own over
+    67,887 calls). Each call adds the same ones-grad, so the values
+    grow but the per-call work is identical.
+    """
+    t = Tensor.zeros((n,), requires_grad=True)
+    t.grad = Tensor.zeros((n,))
+    g = Tensor.ones((n,))
+    t0 = time.perf_counter()
+    for _ in range(reps):
+        t._accum(g)
+    return (time.perf_counter() - t0) / reps * 1000.0
+
+
 def _time_backward(m, k, n, reps):
     a_data = Tensor.randn((m, k), seed=0).tolist()
     b_data = Tensor.randn((m, k), seed=1).tolist()
@@ -203,6 +221,22 @@ def main():
         finally:
             tensor_mod._C_AVAILABLE = True
         print(f"  ({m},{n}): {ms_c:>9.2f} {ms_py:>9.2f} "
+              f"{ms_py / ms_c:>7.2f}x")
+    print("\nTensor._accum (ms/call, C vs Python += loop):")
+    print(f"  {'n':>18} {'C':>9} {'Python':>9} {'speedup':>8}")
+    for n, reps in [(512, 200), (4096, 50), (16384, 20)]:
+        if not dc.C_AVAILABLE:
+            print("  C core not built — Python numbers only")
+            ms_py = _time_accum(n, reps)
+            print(f"  {n:>18}: {ms_py:>9.3f} (Python only)")
+            continue
+        ms_c = _time_accum(n, reps)
+        tensor_mod._C_AVAILABLE = False  # force the Python loop
+        try:
+            ms_py = _time_accum(n, reps)
+        finally:
+            tensor_mod._C_AVAILABLE = True
+        print(f"  {n:>18}: {ms_c:>9.3f} {ms_py:>9.3f} "
               f"{ms_py / ms_c:>7.2f}x")
     print("OK — backward benchmark complete.")
 

@@ -111,6 +111,102 @@ def test_mul_broadcast_keeps_python_path():
     print("test_mul_broadcast_keeps_python_path OK")
 
 
+# -- C in-place accumulation (slice 2) -----------------------------------
+
+def test_c_accum_into_matches():
+    # The C accum kernel (dst[i] += src[i]) matches the Python loop
+    # bit-for-bit, and refuses mismatched lengths.
+    if not dc.C_AVAILABLE:
+        print("SKIP test_c_accum_into_matches (C core not built)")
+        return
+    dst = array("f", [1.0, -2.0, 0.5, 0.0])
+    src = array("f", [0.5, 1.0, -2.5, 3.0])
+    dc.accum_into_c(dst, src)
+    _close(dst, [1.5, -1.0, -2.0, 3.0])
+    dst2 = array("f", [1.0, 2.0])
+    try:
+        dc.accum_into_c(dst2, array("f", [1.0]))
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("mismatched lengths did not raise")
+    print("test_c_accum_into_matches OK")
+
+
+def test_accum_uses_c_path():
+    # Tensor._accum's second accumulation goes through the C kernel
+    # when built (a spy counts the calls), gives the same grads as
+    # the Python loop, and the Day 16 copy-on-write aliasing rule
+    # still holds with the C path on.
+    if not dc.C_AVAILABLE:
+        print("SKIP test_accum_uses_c_path (C core not built)")
+        return
+    a = Tensor([1.0, 2.0], requires_grad=True)
+    b = Tensor([3.0, 4.0], requires_grad=True)
+    c = a + b
+    d = a * 2.0
+    # Spy on the kernel: the fan-out into a needs one C accumulation
+    # (second _accum call), the first takes ownership without a loop.
+    calls = []
+    real = tensor_mod._accum_into_c
+
+    def spy(dst, src):
+        calls.append(len(dst))
+        return real(dst, src)
+
+    tensor_mod._accum_into_c = spy
+    try:
+        (c.sum() + d.sum()).backward()
+    finally:
+        tensor_mod._accum_into_c = real
+    assert calls == [2], f"C accum not called once: {calls}"
+    _close(list(a.grad._data), [3.0, 3.0])  # 1 via c + 2 via d
+    _close(list(c.grad._data), [1.0, 1.0])  # CoW kept c.grad at 1
+    # Same grads with the Python loop forced on.
+    a2 = Tensor([1.0, 2.0], requires_grad=True)
+    b2 = Tensor([3.0, 4.0], requires_grad=True)
+    c2 = a2 + b2
+    d2 = a2 * 2.0
+    tensor_mod._C_AVAILABLE = False
+    try:
+        (c2.sum() + d2.sum()).backward()
+    finally:
+        tensor_mod._C_AVAILABLE = True
+    _close(list(a2.grad._data), list(a.grad._data))
+    _close(list(c2.grad._data), list(c.grad._data))
+    print("test_accum_uses_c_path OK")
+
+
+def test_tape_accum_uses_c_path():
+    # Tape._accum's second accumulation also goes through the C
+    # kernel (pool grads are array('f')), with the same grads as
+    # the Python loop — checked on a fan-out graph (a used twice).
+    from darklearn.darkcore import CoreTensor, Tape
+    if not dc.C_AVAILABLE:
+        print("SKIP test_tape_accum_uses_c_path (C core not built)")
+        return
+
+    def run():
+        tape = Tape()
+        a = tape.leaf([1.0, 2.0])
+        b = tape.leaf([3.0, 4.0])
+        loss = ((a + b) + (a * 2.0)).sum()
+        loss.backward()
+        return list(a.grad), list(b.grad)
+
+    ga_c, gb_c = run()
+    _close(ga_c, [3.0, 3.0])
+    _close(gb_c, [1.0, 1.0])
+    dc.C_AVAILABLE = False
+    try:
+        ga_py, gb_py = run()
+    finally:
+        dc.C_AVAILABLE = True
+    _close(ga_py, ga_c)
+    _close(gb_py, gb_c)
+    print("test_tape_accum_uses_c_path OK")
+
+
 if __name__ == "__main__":
     tests = [v for k, v in sorted(globals().items())
              if k.startswith("test_")]

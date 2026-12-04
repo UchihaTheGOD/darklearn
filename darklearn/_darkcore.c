@@ -7,7 +7,8 @@
  * (``matmul_t_grads``), which ``Tensor.matmul_t``'s backward uses,
  * and the ``matmul_t`` forward itself (A @ B.T, no transposed copy),
  * plus the two elementwise products a mul backward needs
- * (``mul_grads``: G * B and G * A in one call).
+ * (``mul_grads``: G * B and G * A in one call) and the in-place
+ * grad accumulation (``accum``: dst[i] += src[i]).
  * No external libraries, only the C stdlib and the CPython C API.
  *
  * Inputs/outputs cross the boundary as raw float32 bytes: the Python
@@ -437,6 +438,53 @@ darkcore_mul_grads(PyObject *self, PyObject *args)
     return res;
 }
 
+/* --- in-place accumulation -------------------------------------------- */
+/* accum(dst, src) -> None
+ * In-place ``dst[i] += src[i]`` over len(dst) float32 elements.
+ * ``dst`` is the stored grad (writable buffer), ``src`` the new
+ * grad (readable buffer); both must hold the same number of
+ * float32 elements. The C path for the ``+=`` loop in
+ * ``Tensor._accum`` and ``Tape._accum`` — Day 18's profile made
+ * that loop the second cProfile sink of a tiny-LM epoch
+ * (``_accum`` 1.40s own over 67,887 calls). Each add is computed
+ * in double and stored as float32 — the same rounding as the
+ * Python ``arr[i] += x`` (float32 read, double add, float32
+ * store), so results match the Python loop bit-for-bit.
+ */
+static PyObject *
+darkcore_accum(PyObject *self, PyObject *args)
+{
+    PyObject *dst_obj, *src_obj;
+    if (!PyArg_ParseTuple(args, "OO", &dst_obj, &src_obj))
+        return NULL;
+
+    Py_buffer dst_buf, src_buf;
+    if (PyObject_GetBuffer(dst_obj, &dst_buf, PyBUF_WRITABLE) < 0)
+        return NULL;
+    if (get_float_buffer(src_obj, &src_buf, "src") < 0) {
+        PyBuffer_Release(&dst_buf);
+        return NULL;
+    }
+    if (dst_buf.len != src_buf.len || dst_buf.len % 4 != 0) {
+        PyErr_SetString(PyExc_ValueError,
+                        "dst and src must hold the same number of "
+                        "float32 elements");
+        PyBuffer_Release(&dst_buf);
+        PyBuffer_Release(&src_buf);
+        return NULL;
+    }
+
+    float *dst = (float *)dst_buf.buf;
+    float *src = (float *)src_buf.buf;
+    Py_ssize_t n = dst_buf.len / (Py_ssize_t)sizeof(float);
+    for (Py_ssize_t i = 0; i < n; i++)
+        dst[i] = (float)((double)dst[i] + (double)src[i]);
+
+    PyBuffer_Release(&dst_buf);
+    PyBuffer_Release(&src_buf);
+    Py_RETURN_NONE;
+}
+
 /* --- fused linear + relu ---------------------------------------------- */
 /* fused_linear_relu(x, w, b, batch, in_f, out_f) -> (out_bytes, mask_bytes)
  * x: (batch, in_f), w: (out_f, in_f), b: (out_f,).
@@ -634,6 +682,9 @@ static PyMethodDef DarkcoreMethods[] = {
     {"mul_grads", darkcore_mul_grads, METH_VARARGS,
      "mul_grads(g, a, b, n) -> (bytes, bytes): "
      "grad_a = G * B, grad_b = G * A for a same-shape mul backward."},
+    {"accum", darkcore_accum, METH_VARARGS,
+     "accum(dst, src) -> None: in-place dst[i] += src[i] over "
+     "float32 buffers of the same length."},
     {"fused_linear_relu", darkcore_fused_linear_relu, METH_VARARGS,
      "fused_linear_relu(x, w, b, batch, in_f, out_f) -> (bytes, bytes)."},
     {"fused_sgd", darkcore_fused_sgd, METH_VARARGS,

@@ -25,11 +25,13 @@ try:
     from .darkcore import matmul_t_c as _matmul_t_c
     from .darkcore import matmul_t_grads_c as _matmul_t_grads_c
     from .darkcore import mul_grads_c as _mul_grads_c
+    from .darkcore import accum_into_c as _accum_into_c
 except Exception:  # pragma: no cover - C core missing / old build
     _C_AVAILABLE = False
     _matmul_t_c = None
     _matmul_t_grads_c = None
     _mul_grads_c = None
+    _accum_into_c = None
 
 Number = Union[int, float]
 
@@ -271,8 +273,15 @@ class Tensor:
                 self.grad = Tensor(list(self.grad._data),
                                    shape=self.grad.shape)
                 self._grad_shared = False
-            for i in range(self.grad.numel):
-                self.grad._data[i] += grad._data[i]
+            if _C_AVAILABLE:
+                # Day 19: the in-place loop goes through the C
+                # kernel when built (same values, bit-for-bit —
+                # double add, float32 store, like the Python loop
+                # below). Both grads are always ``array('f')``.
+                _accum_into_c(self.grad._data, grad._data)
+            else:
+                for i in range(self.grad.numel):
+                    self.grad._data[i] += grad._data[i]
 
     def _new(self, flat, shape, parents, op, backward_fn) -> "Tensor":
         requires = any(getattr(p, "requires_grad", False) for p in parents)
