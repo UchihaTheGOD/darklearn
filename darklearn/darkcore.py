@@ -304,6 +304,25 @@ def matmul_t_c(a, b, m: int, k: int, n: int):
     return out
 
 
+def matmul_fwd_c(a, b, m: int, k: int, n: int):
+    """``A @ B`` via the C core: ``a`` is (m, k), ``b`` is (k, n).
+
+    Returns a fresh ``array('f')`` of shape (m, n) — the forward of
+    ``Tensor.__matmul__``. Double accumulation in k order, the same
+    order as the Python loops in ``Tensor.__matmul__``, so results
+    match them to float32 rounding (the tiled ``matmul`` kernel
+    accumulates in float32 and drifts ~1e-3 at n=128 — too coarse
+    for this forward). Raises if C is unavailable.
+    """
+    if not C_AVAILABLE:
+        raise RuntimeError("C core not built — run scripts/build_c.py, "
+                           "or use the pure-Python matmul instead")
+    raw = _C.matmul_fwd(a, b, m, k, n)
+    out = array("f")
+    out.frombytes(raw)
+    return out
+
+
 def matmul_grads_c(g, a, b, m: int, k: int, n: int):
     """Both matmul grads for ``C = A @ B`` via the C core.
 
@@ -781,19 +800,37 @@ class Tape:
                             gb[j] += d[base + j]
                     self._accum(ins[2], gb)
                     pool.release(gb)
-                if x.requires_grad:
-                    tmp = pool.acquire_dirty(batch * in_f)
-                    matmul_rows_into(d, w._data, batch, out_f, in_f, tmp)
-                    self._accum(ins[0], tmp)
-                    pool.release(tmp)
-                if w.requires_grad:
-                    dt = pool.acquire_dirty(out_f * batch)
-                    _transpose_into(d, batch, out_f, dt)
-                    tmp = pool.acquire_dirty(out_f * in_f)
-                    matmul_rows_into(dt, x._data, out_f, batch, in_f, tmp)
-                    self._accum(ins[1], tmp)
-                    pool.release(tmp)
-                    pool.release(dt)
+                if x.requires_grad or w.requires_grad:
+                    if C_AVAILABLE:
+                        # Day 20: one C call for both matmul grads.
+                        # grad_x = d @ W and grad_w = d.T @ x are
+                        # exactly matmul_t_grads' two returns
+                        # (G @ B, G.T @ A) with G = d, A = x, B = w —
+                        # no transpose buffer, no row-list building.
+                        # The Python path below (two matmul_rows_into
+                        # calls + a transpose) stays as the fallback.
+                        ga, gw = matmul_t_grads_c(
+                            d, x._data, w._data, batch, in_f, out_f)
+                        if x.requires_grad:
+                            self._accum(ins[0], ga)
+                        if w.requires_grad:
+                            self._accum(ins[1], gw)
+                    else:
+                        if x.requires_grad:
+                            tmp = pool.acquire_dirty(batch * in_f)
+                            matmul_rows_into(d, w._data, batch, out_f,
+                                             in_f, tmp)
+                            self._accum(ins[0], tmp)
+                            pool.release(tmp)
+                        if w.requires_grad:
+                            dt = pool.acquire_dirty(out_f * batch)
+                            _transpose_into(d, batch, out_f, dt)
+                            tmp = pool.acquire_dirty(out_f * in_f)
+                            matmul_rows_into(dt, x._data, out_f, batch,
+                                             in_f, tmp)
+                            self._accum(ins[1], tmp)
+                            pool.release(tmp)
+                            pool.release(dt)
                 pool.release(d)
             elif op == OP_SOFTMAX:
                 v = values[ins[0]]
@@ -1381,8 +1418,8 @@ __all__ = [
     "C_AVAILABLE", "c_available",
     "BufferPool", "Tape", "CoreTensor",
     "matmul_tiled", "matmul_tiled_into", "matmul_rows", "matmul_rows_into",
-    "matmul_c", "matmul", "matmul_t_c", "matmul_grads_c", "matmul_t_grads_c",
-    "mul_grads_c", "accum_into_c",
+    "matmul_c", "matmul", "matmul_t_c", "matmul_fwd_c", "matmul_grads_c",
+    "matmul_t_grads_c", "mul_grads_c", "accum_into_c",
     "fused_linear_relu_raw", "fused_linear_relu_c", "fused_linear_relu",
     "fused_sgd_step", "fused_sgd_step_py", "fused_sgd_step_c",
 ]

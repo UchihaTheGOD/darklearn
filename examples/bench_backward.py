@@ -25,6 +25,20 @@ before/after numbers are comparable:
   this forward the top cProfile sink (13.5s own over 6,030 calls
   in one epoch), so this section is the number that decides
   whether the C forward moved the epoch.
+- one fused linear+ReLU layer (Day 20): the fused backward's
+  two Python ``matmul_rows_into`` calls + transpose vs one C
+  ``matmul_t_grads`` call for both grads, A/B'd by toggling
+  ``darkcore.C_AVAILABLE``. Day 19's deep-MLP profile made the
+  fused backward the tape step's cost (2.44 ms vs 0.61 ms for
+  the composed form, in isolation) — this section is the
+  number that decides whether the C grads close that gap.
+- plain ``Tensor.__matmul__`` (Day 20): the C forward
+  (``matmul_fwd``: A @ B, double accumulation) + the C grads
+  (``matmul_grads``) vs the Python triple loops, same toggle.
+  Day 19's profile made the plain-matmul backward the epoch's
+  top sink (1.71s own over 3,216 calls — SDPA's ``weights @ v``
+  and the MHA out-projection), so these sections are the
+  numbers that decide whether the C paths move the epoch.
 
     python3 examples/bench_backward.py
 
@@ -42,7 +56,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from darklearn import Tensor
 from darklearn import darkcore as dc
 from darklearn import tensor as tensor_mod
-from darklearn.darkcore import Tape
+from darklearn.darkcore import Tape, fused_linear_relu
 
 # Baseline (pre-pooling, 2026-11-28, this VM):
 BASELINE_BACKWARD = {(8, 16, 8): 0.45, (32, 32, 32): 4.83}
@@ -72,6 +86,33 @@ def _time_matmul_t(m, k, n, reps):
         a.zero_grad()
         b.zero_grad()
         a.matmul_t(b).sum().backward()
+    return (time.perf_counter() - t0) / reps * 1000.0
+
+
+def _time_matmul_fwd(m, k, n, reps):
+    """Forward of ``a @ b`` only, ms per call.
+
+    No grads (``requires_grad=False``), so the graph nodes are
+    built but no backward runs — this isolates the forward loops
+    the Day 20 C kernel replaces.
+    """
+    a = Tensor.randn((m, k), seed=0)
+    b = Tensor.randn((k, n), seed=1)
+    t0 = time.perf_counter()
+    for _ in range(reps):
+        a @ b
+    return (time.perf_counter() - t0) / reps * 1000.0
+
+
+def _time_matmul(m, k, n, reps):
+    """Forward + backward of ``a @ b`` summed, ms per call."""
+    a = Tensor.randn((m, k), seed=0, requires_grad=True)
+    b = Tensor.randn((k, n), seed=1, requires_grad=True)
+    t0 = time.perf_counter()
+    for _ in range(reps):
+        a.zero_grad()
+        b.zero_grad()
+        (a @ b).sum().backward()
     return (time.perf_counter() - t0) / reps * 1000.0
 
 
@@ -125,6 +166,29 @@ def _time_backward(m, k, n, reps):
     return (time.perf_counter() - t0) / reps * 1000.0
 
 
+def _time_fused_layer(batch, in_f, out_f, reps):
+    """Forward + backward of one fused_linear_relu layer, ms per call.
+
+    The Day 20 C path (one ``matmul_t_grads`` call for both grads)
+    vs the Python path (two ``matmul_rows_into`` calls + a
+    transpose). The caller toggles ``darkcore.C_AVAILABLE`` to A/B
+    them in one process.
+    """
+    import random
+    rng = random.Random(20)
+    x_vals = [rng.uniform(-1, 1) for _ in range(batch * in_f)]
+    w_vals = [rng.uniform(-0.5, 0.5) for _ in range(out_f * in_f)]
+    b_vals = [rng.uniform(-0.5, 0.5) for _ in range(out_f)]
+    t0 = time.perf_counter()
+    for _ in range(reps):
+        tape = Tape()
+        x = tape.leaf(x_vals, shape=(batch, in_f))
+        w = tape.leaf(w_vals, shape=(out_f, in_f))
+        b = tape.leaf(b_vals, shape=(out_f,))
+        fused_linear_relu(x, w, b).sum().backward()
+    return (time.perf_counter() - t0) / reps * 1000.0
+
+
 def _time_fused_sgd(sizes, momentum, weight_decay, reps, use_c):
     params = [array("f", [0.5] * n) for n in sizes]
     grads = [array("f", [0.1] * n) for n in sizes]
@@ -146,6 +210,29 @@ def main():
         base = BASELINE_BACKWARD[(m, k, n)]
         print(f"  ({m},{k})@({k},{n}): {ms:>9.2f} "
               f"{base / ms:>11.2f}x")
+
+    # One fused linear+ReLU layer: the C grads (one matmul_t_grads
+    # call) vs the Python path (two matmul_rows_into calls + a
+    # transpose), same process, same shapes as the deep-MLP
+    # profiler's isolated layer (64, 16) -> (64, 16).
+    print("\none fused linear+ReLU layer (ms/call, C grads vs Python):")
+    print(f"  {'shape':>18} {'C':>9} {'Python':>9} {'speedup':>8}")
+    for (batch, in_f, out_f), reps in [((64, 16, 16), 50),
+                                       ((8, 64, 16), 100)]:
+        if not dc.C_AVAILABLE:
+            print("  C core not built — Python numbers only")
+            ms_py = _time_fused_layer(batch, in_f, out_f, reps)
+            print(f"  ({batch},{in_f})->({out_f}): {ms_py:>9.2f} "
+                  f"(Python only)")
+            continue
+        ms_c = _time_fused_layer(batch, in_f, out_f, reps)
+        dc.C_AVAILABLE = False  # force the Python backward
+        try:
+            ms_py = _time_fused_layer(batch, in_f, out_f, reps)
+        finally:
+            dc.C_AVAILABLE = True
+        print(f"  ({batch},{in_f})->({out_f}): {ms_c:>9.2f} {ms_py:>9.2f} "
+              f"{ms_py / ms_c:>7.2f}x")
 
     # Param sizes of a tiny GPT-ish model: embedding + blocks + head.
     sizes = [384 * 16, 16 * 16, 16 * 64, 64 * 16, 16 * 384, 384]
@@ -199,6 +286,48 @@ def main():
         finally:
             tensor_mod._C_AVAILABLE = True
         print(f"  ({m},{k})@({n},{k}).T: {ms_c:>9.2f} {ms_py:>9.2f} "
+              f"{ms_py / ms_c:>7.2f}x")
+
+    # Plain matmul forward+backward: C forward + grads vs the
+    # Python triple loops, same toggle. The shapes are the two
+    # attention sites: SDPA's weights @ v (8,8)@(8,16) and the
+    # MHA out-projection head @ W-block (8,16)@(16,16), plus the
+    # (8,16)@(16,384) head projection width.
+    print("\nplain matmul forward+backward (ms/call, C vs Python loops):")
+    print(f"  {'shape':>18} {'C':>9} {'Python':>9} {'speedup':>8}")
+    for (m, k, n), reps in [((8, 8, 16), 50), ((8, 16, 16), 50),
+                            ((8, 16, 384), 20)]:
+        if not dc.C_AVAILABLE:
+            print("  C core not built — Python numbers only")
+            ms_py = _time_matmul(m, k, n, reps)
+            print(f"  ({m},{k})@({k},{n}): {ms_py:>9.2f} (Python only)")
+            continue
+        ms_c = _time_matmul(m, k, n, reps)
+        tensor_mod._C_AVAILABLE = False  # force the Python loops
+        try:
+            ms_py = _time_matmul(m, k, n, reps)
+        finally:
+            tensor_mod._C_AVAILABLE = True
+        print(f"  ({m},{k})@({k},{n}): {ms_c:>9.2f} {ms_py:>9.2f} "
+              f"{ms_py / ms_c:>7.2f}x")
+
+    # Plain matmul forward only: C forward vs the Python triple loop.
+    print("\nplain matmul forward only (ms/call, C vs Python loops):")
+    print(f"  {'shape':>18} {'C':>9} {'Python':>9} {'speedup':>8}")
+    for (m, k, n), reps in [((8, 8, 16), 200), ((8, 16, 16), 200),
+                            ((8, 16, 384), 50)]:
+        if not dc.C_AVAILABLE:
+            print("  C core not built — Python numbers only")
+            ms_py = _time_matmul_fwd(m, k, n, reps)
+            print(f"  ({m},{k})@({k},{n}): {ms_py:>9.2f} (Python only)")
+            continue
+        ms_c = _time_matmul_fwd(m, k, n, reps)
+        tensor_mod._C_AVAILABLE = False  # force the Python loops
+        try:
+            ms_py = _time_matmul_fwd(m, k, n, reps)
+        finally:
+            tensor_mod._C_AVAILABLE = True
+        print(f"  ({m},{k})@({k},{n}): {ms_c:>9.2f} {ms_py:>9.2f} "
               f"{ms_py / ms_c:>7.2f}x")
 
     # Elementwise mul forward+backward: C grads vs the Python list
