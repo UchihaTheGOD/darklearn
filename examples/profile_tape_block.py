@@ -16,8 +16,9 @@ seq 8, single head, exact GELU, 30 steps). Two views, both printed:
 2. A record census of one step's tape (records by op code — how
    many of the 28 are the fused GELU's 1 record, vs 9 composed),
    plus an isolated timing of the GELU alone, composed vs fused
-   (forward + backward on an (8, 64) leaf, 30 reps) so the fused
-   op's saving is a measured number, not a guess. A cProfile of
+   (forward + backward on an (8, 64) leaf, median of 30 reps
+   after 5 warm-up, Day 20) so the fused op's saving is a
+   measured number, not a guess. A cProfile of
    one full tape step (forward + backward) is printed too.
 
     python3 examples/profile_tape_block.py
@@ -28,6 +29,7 @@ Takes ~30s. Nothing here changes the model or the training code.
 import cProfile
 import math
 import pstats
+import statistics
 import sys
 import time
 from io import StringIO
@@ -108,27 +110,34 @@ def build_step(A, ids, vocab, pos_flat, mask_flat, onehot_flat, scale):
 
 def time_gelu_isolated():
     """GELU alone, composed vs fused, forward + backward, on an
-    (8, 64) leaf (the MLP width in the tape block) — 30 reps,
-    fresh tape each. Returns (composed_ms, fused_ms, records)."""
+    (8, 64) leaf (the MLP width in the tape block) — 5 warm-up reps
+    (discarded) then the median of 30 reps, fresh tape each, so one
+    GC pause cannot dominate the reported number the way the first
+    Day 19 run's 1.449 ms fused GELU did. Returns (composed_ms,
+    fused_ms, records)."""
     n = SEQ_LEN * 4 * D_MODEL
     vals = [0.01 * ((i * 7) % 13 - 6) for i in range(n)]
+    warmup = 5
     reps = 30
 
     def time_one(fn):
-        fwd_s = bwd_s = 0.0
+        fwd, bwd = [], []
         n_records = 0
-        for _ in range(reps):
+        for r in range(warmup + reps):
             tape = Tape()
             x = tape.leaf(vals, shape=(SEQ_LEN, 4 * D_MODEL))
             t0 = time.perf_counter()
             y = fn(x)
             loss = (y * y).sum()
-            fwd_s += time.perf_counter() - t0
+            f = time.perf_counter() - t0
             t0 = time.perf_counter()
             loss.backward()
-            bwd_s += time.perf_counter() - t0
+            b = time.perf_counter() - t0
+            if r >= warmup:
+                fwd.append(f)
+                bwd.append(b)
             n_records = len(tape.records)
-        return fwd_s / reps, bwd_s / reps, n_records
+        return statistics.median(fwd), statistics.median(bwd), n_records
 
     c_fwd, c_bwd, c_records = time_one(_tape_gelu)
     f_fwd, f_bwd, f_records = time_one(lambda x: x.gelu())
@@ -185,7 +194,8 @@ def main():
     c_total = c_fwd + c_bwd
     f_total = f_fwd + f_bwd
     step_ms = 1000 * total / STEPS
-    print(f"\n== GELU in isolation, (8, 64) ==")
+    print(f"\n== GELU in isolation, (8, 64), "
+          f"median of 30 reps after 5 warm-up ==")
     print(f"  composed ({c_records} records): forward {1000 * c_fwd:.3f} ms"
           f" + backward {1000 * c_bwd:.3f} ms = {1000 * c_total:.3f} ms"
           f"  ({100 * c_total / (total / STEPS):.1f}% of one tape step)")
