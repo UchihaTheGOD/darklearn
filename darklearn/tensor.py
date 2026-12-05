@@ -19,16 +19,25 @@ from typing import Iterable, Sequence, Union
 # ``self @ other.T``. Imported like ``optim.py`` imports
 # ``fused_sgd_step`` — ``darkcore`` does not import ``tensor``, so
 # there is no cycle; if the C core is not built the Python loops in
-# ``matmul_t._bw`` stay the path.
+# ``matmul_t._bw`` stay the path. Day 20 adds the same treatment
+# for plain ``__matmul__`` (``matmul_fwd_c`` forward,
+# ``matmul_grads_c`` backward) — the two plain-matmul sites in
+# attention (SDPA's ``weights @ v``, the MHA out-projection) go
+# through ``__matmul__``, so they get the C path with no nn.py
+# change.
 try:
     from .darkcore import C_AVAILABLE as _C_AVAILABLE
     from .darkcore import matmul_t_c as _matmul_t_c
+    from .darkcore import matmul_fwd_c as _matmul_fwd_c
+    from .darkcore import matmul_grads_c as _matmul_grads_c
     from .darkcore import matmul_t_grads_c as _matmul_t_grads_c
     from .darkcore import mul_grads_c as _mul_grads_c
     from .darkcore import accum_into_c as _accum_into_c
 except Exception:  # pragma: no cover - C core missing / old build
     _C_AVAILABLE = False
     _matmul_t_c = None
+    _matmul_fwd_c = None
+    _matmul_grads_c = None
     _matmul_t_grads_c = None
     _mul_grads_c = None
     _accum_into_c = None
@@ -542,19 +551,44 @@ class Tensor:
         k2, n = other.shape
         if k1 != k2:
             raise ValueError(f"matmul shape mismatch {self.shape} @ {other.shape}")
-        out_flat = [0.0] * (m * n)
-        for i in range(m):
-            for j in range(n):
-                s = 0.0
-                for k in range(k1):
-                    s += float(self._data[i * k1 + k]) * float(other._data[k * n + j])
-                out_flat[i * n + j] = s
+        if _C_AVAILABLE:
+            # Day 20: one C call for the forward (A @ B, double
+            # accumulation in k order — matches the Python loops
+            # below to float32 rounding). The loops stay as the
+            # fallback when the C core is not built. This is the
+            # forward of the two plain-matmul sites the Day 19
+            # profile made the epoch's top sink: SDPA's
+            # ``weights @ v`` and the MHA out-projection's
+            # ``head @ W_out-block`` — both go through here, so
+            # both get the C path with no change to nn.py.
+            out_flat = _matmul_fwd_c(self._data, other._data, m, k1, n)
+        else:
+            out_flat = [0.0] * (m * n)
+            for i in range(m):
+                for j in range(n):
+                    s = 0.0
+                    for k in range(k1):
+                        s += float(self._data[i * k1 + k]) * float(other._data[k * n + j])
+                    out_flat[i * n + j] = s
         out = self._new(out_flat, (m, n), (self, other), "matmul", lambda: None)
 
         def _bw():
             if out.grad is None:
                 return
             g = out.grad  # (m, n)
+            if _C_AVAILABLE and (self.requires_grad or other.requires_grad):
+                # Day 20: one C call for both grads (grad_A = G @ B.T,
+                # grad_B = A.T @ G), double accumulation stored as
+                # float32 — matches the Python loops below to float32
+                # rounding. The loops stay as the fallback when the
+                # C core is not built.
+                ga_raw, gb_raw = _matmul_grads_c(
+                    g._data, self._data, other._data, m, k1, n)
+                if self.requires_grad:
+                    self._accum(Tensor(ga_raw, shape=self.shape))
+                if other.requires_grad:
+                    other._accum(Tensor(gb_raw, shape=other.shape))
+                return
             if self.requires_grad:
                 # grad_A = G @ B.T  (m, n) @ (n, k) -> (m, k)
                 ga = [0.0] * (m * k1)
