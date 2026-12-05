@@ -19,6 +19,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from darklearn import Tensor
 from darklearn import darkcore as dc
+from darklearn import tensor as tensor_mod
 
 
 def _bench(fn, n, reps):
@@ -52,7 +53,17 @@ def main() -> None:
     print(f"\n{'n':>5} {'kernel':>10} {'sec/matmul':>12} {'MFLOPS':>10} "
           f"{'vs naive':>9}")
     for n, reps in [(64, 3), (128, 2)]:
-        naive_s = _bench(lambda x, y: x @ y, n, reps)
+        # Day 20: `x @ y` now goes through the C matmul_fwd kernel
+        # when the core is built, so the naive baseline must force
+        # the Python triple loop — otherwise "naive" measures the
+        # C kernel (≈1900 MFLOPS at n=64 on this VM) and every
+        # ratio in this table is meaningless. Same toggle pattern
+        # as bench_backward.py.
+        tensor_mod._C_AVAILABLE = False
+        try:
+            naive_s = _bench(lambda x, y: x @ y, n, reps)
+        finally:
+            tensor_mod._C_AVAILABLE = True
         flops = 2.0 * n ** 3 / naive_s / 1e6
         print(f"{n:>5} {'naive':>10} {naive_s:>12.4f} {flops:>10.2f} "
               f"{'1.00x':>9}")
