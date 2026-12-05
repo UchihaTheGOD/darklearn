@@ -2187,3 +2187,239 @@ tokenizer checkpoints)
 4. Re-profile the tiny-LM epoch after 1–2 and report whether
    backward's share of the epoch moved.
 5. Write Day 20 entry in this file. Keep each slice to its own small commit.
+
+## Day 20 — 2026-12-05 — v0.1.0-day20 (Month 6 — C fused grads, C plain matmul, tape leads everywhere)
+
+### Built
+- C matmul grads for the fused-linear-ReLU backward
+  (`darklearn/darkcore.py`): `Tape.backward`'s
+  `OP_FUSED_LINEAR_RELU` branch now takes one
+  `matmul_t_grads_c(d, x._data, w._data, batch, in_f, out_f)`
+  call for both grads — grad_x = d @ W and grad_w = d.T @ x
+  are exactly that kernel's two returns (G @ B, G.T @ A) with
+  G = the masked upstream grad, A = x, B = w. No transpose
+  buffer, no row-list building. The Python path (two
+  `matmul_rows_into` calls + a transpose) stays as the
+  fallback when the C core is not built.
+- C forward + backward for plain `Tensor.__matmul__`
+  (`darklearn/_darkcore.c`, `darklearn/darkcore.py`,
+  `darklearn/tensor.py`): new `matmul_fwd` kernel (A @ B,
+  double accumulation in k order — the same order as the
+  Python loops, so results match them bit-for-bit on the
+  probed shapes) with the `matmul_fwd_c` wrapper + export,
+  and the backward goes through one `matmul_grads_c` call
+  for both grads. `Tensor.__matmul__` uses them when the C
+  core is built; the Python triple loops stay as the
+  fallback. The two plain-matmul sites from Day 19's profile
+  — SDPA's `weights @ v` and the MHA out-projection's
+  `head @ W_out-block` — both go through `__matmul__`, so
+  both get the C path with no `nn.py` change (spy tests pin
+  both sites). A new kernel was needed for the forward: the
+  existing tiled `matmul` accumulates in float32 and drifts
+  ~1e-3 at n=128, too coarse for a forward the training
+  parity checks compare at 1e-5.
+- Hardened isolated timings (`examples/profile_tape_block.py`,
+  `examples/profile_tape_deep_mlp.py`): the GELU and
+  fused-layer isolated timings are now the median of 30 reps
+  after 5 warm-up reps (stdlib `statistics.median`), so one
+  GC pause cannot dominate the reported number the way the
+  first Day 19 run's 1.449 ms fused GELU did.
+- `examples/bench_darkcore.py`: the "naive" baseline now
+  forces the Python triple loop (`tensor_mod._C_AVAILABLE =
+  False` around the measurement, same toggle as
+  `bench_backward.py`). Day 20's change made `x @ y` go
+  through C, so the old code measured the C kernel as
+  "naive" (≈1900 MFLOPS at n=64) and every ratio in the
+  table was meaningless. Found by re-running the bench after
+  slice 2, fixed the same day.
+- `examples/bench_backward.py`: fused-layer section (C grads
+  vs Python, toggles `darkcore.C_AVAILABLE`) + plain-matmul
+  forward+backward and forward-only sections (same toggle
+  pattern as the matmul_t sections).
+- README "Performance" section updated to the Day 20 numbers
+  (including the train_tiny_lm note below). `__version__`
+  bumped to `0.1.0-day20`.
+- `tests/test_day20.py`: 7 new tests.
+
+### Measured results (2026-12-05, Python 3.12.3, gcc 13.3, local VM)
+- **C fused grads** (`bench_backward.py`, one fused layer,
+  forward+backward per call, same-process A/B, two runs):
+  (64,16)->(16) **10.9–11.9x**; (8,64)->(16) **23.1–23.7x**
+  vs the Python path.
+- **C plain matmul** (`bench_backward.py`, same-process A/B):
+  forward+backward per call (8,8)@(8,16) **13.9x**, (8,16)@(16,16)
+  **27.7x**, (8,16)@(16,384) **70.4x**; forward only 26.8x /
+  50.7x / 179.7x.
+- **Deep-MLP tape step** (`profile_tape_deep_mlp.py`, 200 steps):
+  **0.75 ms/step** (Day 19: 2.74–2.91 ms/step); leaves 0.03 ms
+  (4.1%), forward 0.11 ms (15.3%), `loss.backward()` 0.59 ms
+  (79.3%), step 0.01 ms. One fused layer in isolation (median
+  of 30 after 5 warm-up): forward 0.161 ms + backward **0.575 ms**
+  = 0.737 ms vs composed 0.493 + 0.600 = 1.092 ms — the fused
+  op is now **0.67x** the composed cost (Day 19: 2.28x *slower*).
+  The fused backward alone went 2.44 ms -> 0.575 ms.
+- **Tape-block profile** (`profile_tape_block.py`, 30 steps):
+  **6.22 ms/step** (Day 19: 5.23–5.90 — same ballpark, VM
+  noise); leaves 0.15 ms (2.4%), forward 2.58 ms (41.5%),
+  backward 3.25 ms (52.2%), step 0.25 ms. GELU in isolation
+  (median): composed 1.489 ms vs fused **0.490 ms (0.33x,
+  saves 0.999 ms/step)** — consistent with Day 18/19, no
+  outlier this time.
+- **Re-profile, tiny-LM epoch** (`profile_backward.py`):
+  forward 2.01s (48.8%), `loss.backward()` **1.47s (35.6%)**,
+  clip+step 0.64s, full epoch **4.12s** (Day 19: 5.16s).
+  `profile_train_step.py`: forward 1.79s (43.3%),
+  backward+clip+step 2.35s (56.7%), full epoch **4.14s**
+  (Day 19: 5.33s). Backward's share fell from 42.8% to 35.6%.
+  cProfile on backward only: the plain `__matmul__._bw` is
+  **0.117s cumulative over 3,216 calls** (was 1.71s own on
+  Day 19); the new top sink is `_reduce_grad` — **0.537s own
+  / 0.622s cumulative over 29,244 calls**. `Tensor.__init__`
+  inside backward is 57,102 calls, 0.406s own.
+- **Tape vs Tensor, 1-block TinyGPT**
+  (`bench_tape_transformer.py`): Tensor 6.06 ms/step, tape
+  **5.04 ms/step — ratio 0.83x** (Day 19: 0.85–0.89x).
+  First loss 10.3822 and final loss 0.1136 identical on both
+  engines, gap 0.0000. **The tape still leads.**
+- **MLP benches** (`bench_tape_vs_tensor.py`): shallow
+  **0.70x** (tape 0.30 vs Tensor 0.42 ms/step; Day 19:
+  0.94–1.07x); deep **0.60x** (tape 0.70 vs Tensor 1.18
+  ms/step; Day 19: 2.35–2.52x) — the fused C grads flipped
+  the deep ratio from 2.4x slower to 0.60x faster. Both
+  0.3624 -> 0.0000 / 1.4102 -> 0.0001, gap 0.0000.
+- **Audit** (`audit_tensor_churn.py`): **105,195**
+  constructions, detach 51, `_flatten` 504, graph nodes
+  45,126 — all unchanged (Day 20 changed no construction
+  counts, only the cost of the matmul loops).
+- **DarkCore bench** (`bench_darkcore.py`, baseline fixed):
+  naive 10.8 MFLOPS (Day 3: ~8.3–8.6 — same ballpark), rows
+  4.6–5.1x, C 563x vs naive.
+
+### Test results (2026-12-05, Python 3.12.3, local VM)
+- `python3 tests/test_day20.py` — **7/7 PASS**:
+  `test_fused_backward_matches_python`,
+  `test_fused_backward_uses_c_grads`,
+  `test_fused_backward_partial_grads`,
+  `test_c_matmul_fwd_matches`, `test_matmul_forward_uses_c`,
+  `test_matmul_backward_uses_c_grads`,
+  `test_sdpa_mha_use_c_matmul`
+- Full suite: **154/154 PASS** (Day 1: 7, Day 2: 7, Day 4: 7,
+  Day 5: 4, Day 6: 7, Day 7: 7, Day 8: 11, Day 9: 8, Day 10: 8,
+  Day 11: 4, Day 12: 9, Day 13: 3, Day 14: 6, Day 15: 12,
+  Day 16: 13, Day 17: 11, Day 18: 7, Day 19: 8, Day 20: 7,
+  DarkCore: 8)
+- `python3 examples/train_mlp.py` — **loss 0.3624 -> 0.0000** (unchanged)
+- `python3 examples/tiny_gpt.py` — **loss 11.2851 -> 0.0001** (unchanged)
+- `python3 examples/generate_text.py` — **greedy reproduces the
+  sentence** (unchanged)
+- `python3 examples/train_tiny_lm.py` — **train 10.1171 ->
+  3.4891 in 8 epochs, val perplexity 1.23** (see Honest notes —
+  moved from the recorded 10.1170 -> 0.8683 in 11 epochs, ppl
+  1.00; the example still passes all its asserts)
+- `python3 examples/bench_backward.py` — **fused layer 10.9–23.7x;
+  plain matmul fwd+bwd 13.9–70.4x; fwd only 26.8–179.7x** (see above)
+- `python3 examples/bench_tape_transformer.py` — **tape 0.83x
+  on the 1-block TinyGPT, gap 0.0000** (see above)
+- `python3 examples/bench_tape_vs_tensor.py` — **shallow 0.70x,
+  deep 0.60x** (see above)
+- `python3 examples/profile_tape_block.py` — **6.22 ms/step;
+  fused GELU 0.33x the composed cost (median)** (see above)
+- `python3 examples/profile_tape_deep_mlp.py` — **0.75 ms/step;
+  fused layer now 0.67x the composed cost** (see above)
+- `python3 examples/profile_backward.py` — **epoch 4.12s, backward
+  35.6%** (was 5.16s / 42.8%)
+- `python3 examples/profile_train_step.py` — **epoch 4.14s** (was 5.33s)
+- `python3 examples/audit_tensor_churn.py` — **105,195
+  constructions** (unchanged), detach 51 (unchanged)
+- `python3 examples/bench_darkcore.py` — **naive 10.8 MFLOPS,
+  rows 4.6–5.1x, C 563x** (baseline fixed, see above)
+
+### Honest notes
+- **The fused op now beats its composition — the Day 19 lesson
+  confirmed in reverse.** Day 19 showed the fused linear+ReLU
+  2.28x *slower* than the composed form and concluded "fusing
+  only wins when the backward is fused too". Day 20 fused the
+  backward (one C call for both grads) and the fused op is now
+  0.67x the composed cost. The deep-MLP tape step fell 2.74–2.91
+  -> 0.75 ms/step on that one change, and the deep ratio flipped
+  from 2.35–2.52x to 0.60x. The tape now leads on all three
+  graphs (transformer 0.83x, shallow 0.70x, deep 0.60x) — but the
+  Day 17 lesson still stands: the lead belongs to whichever engine
+  got optimised most recently, and it is re-measured every day.
+- **`train_tiny_lm.py`'s numbers moved, and the move is not from
+  this day's change.** Today it trains 10.1171 -> 3.4891 in 8
+  epochs (early stopping, best val 0.2076), val perplexity 1.23 —
+  vs the recorded 10.1170 -> 0.8683 in 11 epochs, ppl 1.00.
+  The example still passes all its own asserts (train loss down
+  by more than half, ppl < 5, reloaded model generates
+  byte-identically). Before reporting this as a regression I ran
+  the training in-process with the C matmul paths on vs off
+  (`tensor._C_AVAILABLE` toggles `__matmul__` and `matmul_t`
+  together): the two histories are **bit-identical** (same 8
+  epochs, same losses to the last digit), and the op-level probe
+  shows the new C forward/backward are bit-identical to the
+  Python loops on the probed shapes. So Day 20's change cannot
+  be the cause — and the pure-Python run gives epoch 8 too, so
+  the shift predates Day 20: some earlier pure-Python change
+  (Days 14–17: `_accum` ownership, the scalar fast path, shared
+  grads, the `__init__` fast path) moved the trajectory by ~1e-6
+  in epoch 1, and Adam + early stopping amplified it into a
+  different stopping epoch. The recorded Day 10–19 numbers no
+  longer reproduce; today's numbers are the measured ones, and
+  the A/B probe is the evidence that this day's work is innocent.
+  (The probe script lives in /tmp, not committed — it was a
+  one-off diagnostic, not a library test.)
+- The bench_darkcore baseline is a second instance of the same
+  lesson as the Day 17 tape reversal: a change to what an op
+  *means* silently changes what a benchmark *measures*. The
+  bench's "naive" row was the C kernel for one run before anyone
+  noticed — caught because 1947 MFLOPS for a Python loop is
+  impossible on its face. The fix (force the Python loops for
+  that one row) is in, and the ratios are meaningful again.
+- The tape-block step (6.22 ms/step) is slightly above Day 19's
+  5.23–5.90 range with no tape change this day that touches the
+  block — shared-VM variation, reported as-is, not a regression
+  claim. The transformer ratio (0.83x, one run) is in the same
+  spirit: one run, not a range.
+
+### Bugs fixed during Day 20
+1. Bench bug (found by re-running after slice 2):
+   `bench_darkcore.py`'s "naive" row measured `x @ y`, which
+   now goes through the C `matmul_fwd` kernel — the baseline
+   was the C kernel, not the Python loop. Fixed by forcing the
+   Python loops for that row (same toggle as
+   `bench_backward.py`); naive is back to ~10.8 MFLOPS and the
+   ratios are meaningful again.
+2. Test bug: `_fused_grads` compared `out.tolist()` (nested
+   rows for a 2-d CoreTensor) against a flat list — flattened
+   the output in the helper.
+3. Test bug: the zero-size `matmul_fwd` case passed an empty
+   array for `b`, which needs 6 elements for a (3, 2) operand —
+   `a` is the empty one ((0, 3)), `b` is full.
+4. Test-file slip (caught before running): the MHA spy
+   assertions counted only the out-projection matmuls and
+   missed each head's SDPA `weights @ v` — the expected call
+   lists now include both, in forward order and in reverse
+   (backward) order.
+5. Edit slip (caught by py_compile): an edit joined two lines
+   in `bench_backward.py` (`total = sum(sizes)` + the next
+   print) — restored the newline before running.
+
+### Day 21 — next tasks (Month 6 — optimise, profile-guided)
+1. `_reduce_grad` is the new top sink (0.537s own, 29,244 calls
+   per epoch): profile which shapes dominate (same-shape
+   pass-through vs the (m,n)+(n,) row reduction, 8,844/epoch)
+   and try a C row-reduction or a cheaper same-shape path +
+   re-profile the epoch.
+2. `Tensor.__init__` inside backward: 57,102 calls (0.406s own)
+   — audit which backward closures build the most grad Tensors
+   and whether the C grad arrays can be accumulated without a
+   Tensor wrapper (the Day 14 `_accum` ownership rule decides
+   what is safe).
+3. Tape: the transformer block's backward is still 52.2% of the
+   tape step (3.25 ms/step) — profile which tape records
+   dominate now (matmul 9, layernorm 2, softmax 1, GELU 1) and
+   pick the next C kernel for the biggest one.
+4. Re-profile the tiny-LM epoch after 1–2 and report whether
+   backward's share of the epoch moved.
+5. Write Day 21 entry in this file. Keep each slice to its own small commit.
