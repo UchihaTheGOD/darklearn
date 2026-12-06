@@ -47,6 +47,15 @@ except Exception:  # pragma: no cover - C core missing / old build
 Number = Union[int, float]
 
 
+def _noop_backward():
+    """Shared no-op backward for grad Tensors built by ``_from_raw``.
+
+    ``Tensor.__init__`` creates a fresh ``lambda: None`` per
+    construction; the fast path reuses this one function instead.
+    """
+    return None
+
+
 def _numel(shape: Sequence[int]) -> int:
     n = 1
     for s in shape:
@@ -149,6 +158,36 @@ class Tensor:
         self._prev: tuple[Tensor, ...] = tuple(_prev)
         self._op = _op
         self._backward = _backward or (lambda: None)
+
+    @classmethod
+    def _from_raw(cls, data, shape) -> "Tensor":
+        """Build a Tensor that takes ownership of a fresh ``array('f')``.
+
+        Skips ``__init__``'s type dispatch, copying and validation:
+        the caller guarantees ``data`` is a fresh ``array('f')`` no
+        other node references (the C kernels return fresh arrays;
+        the scalar closures pass a fresh ``array('f', ...)`` copy)
+        and ``shape`` matches its length. A grad is a leaf value,
+        never a graph node, so ``requires_grad`` is False and
+        ``_prev`` is empty. Used by the C-path backward closures
+        (matmul_t / mul / matmul grads) and the scalar closures,
+        where Day 21's profile counted 27,738 + ~5,000 grad-Tensor
+        constructions per tiny-LM epoch — the ``__init__`` overhead
+        plus its ``array('f', data)`` copy is the whole cost there,
+        since the array is already built. Never pass a live array
+        (e.g. another Tensor's ``_data``): the Tensor would alias it
+        and a later in-place accumulation would corrupt the owner.
+        """
+        obj = object.__new__(cls)
+        obj._data = data
+        obj.shape = tuple(shape)
+        obj.requires_grad = False
+        obj.grad = None
+        obj._grad_shared = False
+        obj._prev = ()
+        obj._op = ""
+        obj._backward = _noop_backward
+        return obj
 
     # -- construction helpers -------------------------------------------------
     @classmethod
@@ -281,8 +320,11 @@ class Tensor:
                 # Copy-on-write: someone else still references the
                 # stored grad (an op output's ``.grad``, or a sibling
                 # parent's ``.grad``) — copy before mutating it.
-                self.grad = Tensor(list(self.grad._data),
-                                   shape=self.grad.shape)
+                # Day 21: the copy is a C memcpy (``array('f', ...)``)
+                # plus the fast constructor, not ``list(...)`` +
+                # ``__init__``.
+                self.grad = Tensor._from_raw(
+                    array("f", self.grad._data), self.grad.shape)
                 self._grad_shared = False
             if _C_AVAILABLE:
                 # Day 19: the in-place loop goes through the C
@@ -347,8 +389,11 @@ class Tensor:
 
             def _bw():
                 if out.grad is not None and self.requires_grad:
-                    self._accum(Tensor(list(out.grad._data),
-                                       shape=self.shape))
+                    # Day 21: the grad is a C copy of out.grad (the
+                    # same aliasing safety as the old ``list(...)``
+                    # copy) wrapped by the fast constructor.
+                    self._accum(Tensor._from_raw(
+                        array("f", out.grad._data), self.shape))
             out._backward = _bw
             return out
         other = self._as_tensor(other)
@@ -379,8 +424,8 @@ class Tensor:
 
             def _bw():
                 if out.grad is not None and self.requires_grad:
-                    self._accum(Tensor(list(out.grad._data),
-                                       shape=self.shape))
+                    self._accum(Tensor._from_raw(
+                        array("f", out.grad._data), self.shape))
             out._backward = _bw
             return out
         other = self._as_tensor(other)
@@ -396,8 +441,10 @@ class Tensor:
                 self._accum(self._reduce_grad(g, self.shape), _shared=True)
             if other.requires_grad:
                 # grad of -b
-                neg = Tensor([-float(x) for x in self._reduce_grad(g, other.shape)._data],
-                             shape=other.shape)
+                neg = Tensor._from_raw(
+                    array("f", [-float(x) for x in
+                                self._reduce_grad(g, other.shape)._data]),
+                    other.shape)
                 other._accum(neg)
         out._backward = _bw
         return out
@@ -412,8 +459,9 @@ class Tensor:
 
             def _bw():
                 if out.grad is not None and self.requires_grad:
-                    self._accum(Tensor([-float(gv) for gv in out.grad._data],
-                                       shape=self.shape))
+                    self._accum(Tensor._from_raw(
+                        array("f", [-float(gv) for gv in out.grad._data]),
+                        self.shape))
             out._backward = _bw
             return out
         return self._as_tensor(other).__sub__(self)
@@ -427,9 +475,10 @@ class Tensor:
 
             def _bw():
                 if out.grad is not None and self.requires_grad:
-                    self._accum(Tensor([float(gv) * s
-                                        for gv in out.grad._data],
-                                       shape=self.shape))
+                    self._accum(Tensor._from_raw(
+                        array("f", [float(gv) * s
+                                    for gv in out.grad._data]),
+                        self.shape))
             out._backward = _bw
             return out
         other = self._as_tensor(other)
@@ -453,21 +502,29 @@ class Tensor:
                 ga_raw, gb_raw = _mul_grads_c(
                     g._data, self._data, other._data, out.numel)
                 if self.requires_grad:
-                    ga = Tensor(ga_raw, shape=self.shape)
+                    # Day 21: the C arrays are fresh — _from_raw
+                    # takes ownership, no copy, no __init__ overhead.
+                    ga = Tensor._from_raw(ga_raw, self.shape)
                     self._accum(self._reduce_grad(ga, self.shape),
                                 _shared=True)
                 if other.requires_grad:
-                    gb = Tensor(gb_raw, shape=other.shape)
+                    gb = Tensor._from_raw(gb_raw, other.shape)
                     other._accum(self._reduce_grad(gb, other.shape),
                                  _shared=True)
                 return
             if self.requires_grad:
-                ga = Tensor([float(gv) * bv for gv, bv in zip(g._data, b_flat)],
-                            shape=shape)
+                # Day 21: same fast constructor as the C path — the
+                # list comp still builds the values, __init__ is skipped.
+                ga = Tensor._from_raw(
+                    array("f", [float(gv) * bv
+                                for gv, bv in zip(g._data, b_flat)]),
+                    shape)
                 self._accum(self._reduce_grad(ga, self.shape), _shared=True)
             if other.requires_grad:
-                gb = Tensor([float(gv) * av for gv, av in zip(g._data, a_flat)],
-                            shape=shape)
+                gb = Tensor._from_raw(
+                    array("f", [float(gv) * av
+                                for gv, av in zip(g._data, a_flat)]),
+                    shape)
                 other._accum(self._reduce_grad(gb, other.shape), _shared=True)
         out._backward = _bw
         return out
@@ -484,9 +541,10 @@ class Tensor:
 
             def _bw():
                 if out.grad is not None and self.requires_grad:
-                    self._accum(Tensor([float(gv) / s
-                                        for gv in out.grad._data],
-                                       shape=self.shape))
+                    self._accum(Tensor._from_raw(
+                        array("f", [float(gv) / s
+                                    for gv in out.grad._data]),
+                        self.shape))
             out._backward = _bw
             return out
         other = self._as_tensor(other)
@@ -499,13 +557,18 @@ class Tensor:
                 return
             g = out.grad
             if self.requires_grad:
-                ga = Tensor([float(gv) / bv for gv, bv in zip(g._data, b_flat)],
-                            shape=shape)
+                # Day 21: same fast constructor as the C path.
+                ga = Tensor._from_raw(
+                    array("f", [float(gv) / bv
+                                for gv, bv in zip(g._data, b_flat)]),
+                    shape)
                 self._accum(self._reduce_grad(ga, self.shape), _shared=True)
             if other.requires_grad:
-                gb = Tensor([-float(gv) * av / (bv * bv)
-                             for gv, av, bv in zip(g._data, a_flat, b_flat)],
-                            shape=shape)
+                gb = Tensor._from_raw(
+                    array("f", [-float(gv) * av / (bv * bv)
+                                for gv, av, bv in
+                                zip(g._data, a_flat, b_flat)]),
+                    shape)
                 other._accum(self._reduce_grad(gb, other.shape), _shared=True)
         out._backward = _bw
         return out
@@ -516,8 +579,9 @@ class Tensor:
 
         def _bw():
             if out.grad is not None and self.requires_grad:
-                self._accum(Tensor([-float(x) for x in out.grad._data],
-                                   shape=self.shape))
+                self._accum(Tensor._from_raw(
+                    array("f", [-float(x) for x in out.grad._data]),
+                    self.shape))
         out._backward = _bw
         return out
 
@@ -596,9 +660,11 @@ class Tensor:
                 ga_raw, gb_raw = _matmul_grads_c(
                     g._data, self._data, other._data, m, k1, n)
                 if self.requires_grad:
-                    self._accum(Tensor(ga_raw, shape=self.shape))
+                    # Day 21: fresh C arrays — _from_raw takes
+                    # ownership, no copy, no __init__ overhead.
+                    self._accum(Tensor._from_raw(ga_raw, self.shape))
                 if other.requires_grad:
-                    other._accum(Tensor(gb_raw, shape=other.shape))
+                    other._accum(Tensor._from_raw(gb_raw, other.shape))
                 return
             if self.requires_grad:
                 # grad_A = G @ B.T  (m, n) @ (n, k) -> (m, k)
@@ -677,9 +743,11 @@ class Tensor:
                 ga_raw, gb_raw = _matmul_t_grads_c(
                     g._data, self._data, other._data, m, k1, n)
                 if self.requires_grad:
-                    self._accum(Tensor(ga_raw, shape=self.shape))
+                    # Day 21: fresh C arrays — _from_raw takes
+                    # ownership, no copy, no __init__ overhead.
+                    self._accum(Tensor._from_raw(ga_raw, self.shape))
                 if other.requires_grad:
-                    other._accum(Tensor(gb_raw, shape=other.shape))
+                    other._accum(Tensor._from_raw(gb_raw, other.shape))
                 return
             if self.requires_grad:
                 # grad_A = G @ B  (m, n) @ (n, k) -> (m, k)
@@ -930,7 +998,7 @@ class Tensor:
                 mean_dy_xh = sum(d * xx for d, xx in zip(dy, xh)) / n
                 for j, i in enumerate(range(s, e)):
                     g_flat[i] = inv * (dy[j] - mean_dy - xh[j] * mean_dy_xh)
-            self._accum(Tensor(g_flat, shape=self.shape))
+            self._accum(Tensor._from_raw(array("f", g_flat), self.shape))
         out._backward = _bw
         return out
 
@@ -941,7 +1009,8 @@ class Tensor:
         def _bw():
             if out.grad is not None and self.requires_grad:
                 gv = float(out.grad._data[0])
-                self._accum(Tensor([gv] * self.numel, shape=self.shape))
+                self._accum(Tensor._from_raw(
+                    array("f", [gv] * self.numel), self.shape))
         out._backward = _bw
         return out
 
@@ -960,7 +1029,8 @@ class Tensor:
 
         def _bw():
             if out.grad is not None and self.requires_grad:
-                self._accum(Tensor(list(out.grad._data), shape=orig))
+                self._accum(Tensor._from_raw(
+                    array("f", out.grad._data), orig))
         out._backward = _bw
         return out
 

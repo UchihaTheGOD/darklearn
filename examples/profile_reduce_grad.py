@@ -123,8 +123,8 @@ def main():
         print(f"  bw:{op:28s} {n:6d}  {100 * n / max(n_bw_init, 1):5.1f}%")
 
     # -- isolated row-reduction timing at the epoch's shapes ----------
-    print("\n== row-reduce in isolation, 2000 calls each "
-          "(current Python loop) ==")
+    # (current path: the C kernel when built, else the Python loop)
+    print("\n== row-reduce in isolation, 2000 calls each ==")
     for (rows, cols) in ((8, 16), (8, 64), (8, 384)):
         g = Tensor([0.001 * ((i * 7) % 11 - 5) for i in range(rows * cols)],
                    shape=(rows, cols))

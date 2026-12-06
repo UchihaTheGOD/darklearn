@@ -109,6 +109,94 @@ def test_reduce_grad_other_cases_unchanged():
         raise AssertionError("bad reduction did not raise")
 
 
+# -- Tensor._from_raw fast grad construction (slice 3) ----------------------
+
+def test_from_raw_matches_init():
+    # Same values and shape as Tensor(...), but a leaf: no grad,
+    # no parents, requires_grad False, and the shared no-op backward.
+    raw = array("f", [1.0, -2.0, 3.5, 0.0])
+    t = Tensor._from_raw(raw, (2, 2))
+    assert t.shape == (2, 2) and t.tolist() == [[1.0, -2.0], [3.5, 0.0]]
+    assert t.requires_grad is False and t.grad is None
+    assert t._prev == () and t._op == ""
+    assert t._backward is tensor_mod._noop_backward
+    assert t._backward() is None
+    # Ownership: the Tensor holds the array itself, not a copy —
+    # mutating the source mutates the Tensor. Callers must only
+    # pass fresh arrays (the C kernels return fresh ones).
+    raw[0] = 99.0
+    assert t.tolist()[0][0] == 99.0
+
+
+def test_from_raw_c_paths_used():
+    # After a C-path matmul backward, the stored grads are
+    # _from_raw Tensors (their _backward is the shared no-op).
+    a = Tensor([[1.0, 2.0], [3.0, 4.0]], requires_grad=True)
+    b = Tensor([[0.5, -1.0], [2.0, 0.5]], requires_grad=True)
+    (a @ b).sum().backward()
+    assert a.grad._backward is tensor_mod._noop_backward
+    assert b.grad._backward is tensor_mod._noop_backward
+    _close([v for row in a.grad.tolist() for v in row],
+           [-0.5, 2.5, -0.5, 2.5])
+    _close([v for row in b.grad.tolist() for v in row],
+           [4.0, 4.0, 6.0, 6.0])
+    # Same for matmul_t and mul C paths.
+    c = Tensor([[1.0, 2.0], [3.0, 4.0]], requires_grad=True)
+    d = Tensor([[0.5, -1.0], [2.0, 0.5]], requires_grad=True)
+    (c.matmul_t(d)).sum().backward()
+    assert c.grad._backward is tensor_mod._noop_backward
+    e = Tensor([[1.0, 2.0], [3.0, 4.0]], requires_grad=True)
+    f = Tensor([[0.5, -1.0], [2.0, 0.5]], requires_grad=True)
+    (e * f).sum().backward()
+    assert e.grad._backward is tensor_mod._noop_backward
+
+
+def test_from_raw_grads_parity_and_gradcheck():
+    # C-path grads (via _from_raw) match the Python fallback grads
+    # exactly, and the scalar closures still gradcheck.
+    import random
+    rng = random.Random(21)
+
+    def run(use_c, a_vals, b_vals, w_vals):
+        tensor_mod._C_AVAILABLE = use_c
+        try:
+            a = Tensor(a_vals, requires_grad=True)
+            b = Tensor(b_vals, requires_grad=True)
+            w = Tensor(w_vals, requires_grad=True)
+            loss = ((a @ b).matmul_t(w)).sum() + (a * 0.5).sum()
+            loss.backward()
+            return (a.grad.tolist(), b.grad.tolist(), w.grad.tolist())
+        finally:
+            tensor_mod._C_AVAILABLE = True
+
+    a_vals = [[rng.uniform(-1, 1) for _ in range(3)] for _ in range(2)]
+    b_vals = [[rng.uniform(-1, 1) for _ in range(2)] for _ in range(3)]
+    w_vals = [[rng.uniform(-1, 1) for _ in range(2)] for _ in range(2)]
+    c_grads = run(True, a_vals, b_vals, w_vals)
+    py_grads = run(False, a_vals, b_vals, w_vals)
+    for cg, pg in zip(c_grads, py_grads):
+        _close([v for row in cg for v in row],
+               [v for row in pg for v in row], tol=1e-5)
+
+    def fn(x):
+        return ((x * 2.0 + 1.0) / 3.0 - x).sum()
+
+    assert gradcheck(fn, Tensor([0.5, -1.0, 2.0], requires_grad=True))
+
+
+def test_from_raw_copy_on_write_still_holds():
+    # The Day 16 fan-out rule survives _from_raw: a shared grad is
+    # copied before the second accumulation, so the intermediate
+    # .grad read stays correct.
+    a = Tensor([1.0, 2.0], requires_grad=True)
+    b = Tensor([3.0, 4.0], requires_grad=True)
+    c = a + b
+    d = a * 2.0
+    (c.sum() + d.sum()).backward()
+    _close(a.grad.tolist(), [3.0, 3.0])
+    _close(c.grad.tolist(), [1.0, 1.0])
+
+
 if __name__ == "__main__":
     test_c_reduce_rows_matches()
     print("test_c_reduce_rows_matches OK")
@@ -118,4 +206,12 @@ if __name__ == "__main__":
     print("test_reduce_grad_gradcheck OK")
     test_reduce_grad_other_cases_unchanged()
     print("test_reduce_grad_other_cases_unchanged OK")
+    test_from_raw_matches_init()
+    print("test_from_raw_matches_init OK")
+    test_from_raw_c_paths_used()
+    print("test_from_raw_c_paths_used OK")
+    test_from_raw_grads_parity_and_gradcheck()
+    print("test_from_raw_grads_parity_and_gradcheck OK")
+    test_from_raw_copy_on_write_still_holds()
+    print("test_from_raw_copy_on_write_still_holds OK")
     print("day21 tests OK")
