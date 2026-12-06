@@ -83,7 +83,11 @@ def main():
     def counted_init(self, *args, **kwargs):
         total_init[0] += 1
         frame = sys._getframe(1)
-        if frame is not None and frame.f_code.co_name == "_bw":
+        # Day 21: _bw* — narrow's closures are named _bw1/_bw2, and
+        # the audit (which labels by qualname substring) counts
+        # them; an exact "_bw" match missed 6,432 narrow + 804
+        # getitem constructions per epoch.
+        if frame is not None and frame.f_code.co_name.startswith("_bw"):
             bw_init_counts[_op_of_bw_frame(frame)] += 1
         return orig_init(self, *args, **kwargs)
 

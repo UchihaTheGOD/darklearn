@@ -141,6 +141,50 @@ controlled ones.
   2.35s). The plain `__matmul__._bw` is 0.117s cumulative over
   3,216 calls now (was 1.71s own); the new top sink is
   `_reduce_grad` (0.537s own over 29,244 calls) — the Day 21 lead.
+  **Day 21:** the epoch is **3.66s**
+  (`profile_backward.py`: forward 1.97s, backward **1.05s,
+  28.6%**, clip+step 0.65s) and **3.64s**
+  (`profile_train_step.py`: forward 1.81s, backward+clip+step
+  1.83s) — backward's share fell below forward's for the first
+  time (35.6% -> 28.6%). `_reduce_grad` is 0.116s cumulative now
+  (was 0.622s); the profile by shape case
+  (`examples/profile_reduce_grad.py`) showed the same-shape
+  pass-through is free (20,400 calls, 0.006s) and the (m, n) ->
+  (n,) row reduction is the whole cost (8,442 calls, 0.339s) —
+  fixed by the C kernel below. Constructions per epoch:
+  **69,048** (audit; was 105,195), and the audit and the profile
+  script now agree to within 51 calls after a labelling fix
+  (see PROGRESS.md Day 21).
+- **C row-reduction** (Day 21): one C call for the column sums a
+  broadcast grad reduction needs (`reduce_rows`: out[c] =
+  sum_r g[r*cols+c], double accumulation in row order).
+  In isolation **30x** at (8,16), **80x** at (8,64),
+  **107x** at (8,384) vs the Python loop; full
+  `(x + b).sum()` op 1.10–1.40x (forward + accumulation
+  dominate); the row-reduce case in the profiler fell 0.339s ->
+  **0.039s** per epoch.
+- **`Tensor._from_raw`** (Day 21): grad Tensors built by the
+  C-path backward closures now take ownership of the fresh C
+  array instead of going through `__init__` (which copied the
+  array and built a fresh no-op lambda per call): **0.42 vs
+  1.33 us/call**. `Tensor.__init__` inside backward fell 37,035
+  -> **12,060** calls per epoch (the remaining top site is
+  `narrow._bw`, 6,432 — its closures are named `_bw1`/`_bw2`,
+  which the profile script used to miss; fixed the same day).
+  A grad is still a Tensor — `.grad` must be one — so the
+  wrapper cannot be removed entirely, only made near-free; the
+  ownership contract is in `_from_raw`'s docstring and pinned by
+  test.
+- **C mul grads + C row-reduction for the tape backward**
+  (Day 21): the tape's `OP_MUL` branch reuses `mul_grads` when
+  both operands are the output's shape (broadcast keeps the
+  Python path), and its row reduction reuses `reduce_rows_c`.
+  The tape block's backward fell 2.19 -> **1.13 ms/step**
+  (44.0% -> 28.8% of the step); the isolated mul backward
+  0.254 -> **0.036 ms**. The per-op table in
+  `examples/profile_tape_block.py` now says the biggest
+  remaining Python branch is the fused GELU backward
+  (0.166 ms, 4.2% of a 3.94 ms step) — the Day 22 lead.
 - **C elementwise-mul grads** (Day 19): one C call for both grads
   of a same-shape `a * b` backward (`mul_grads`: G * B and G * A).
   `bench_backward.py`: 1.7–1.9x per mul call vs the Python list
@@ -193,16 +237,19 @@ controlled ones.
   record (`OP_GELU`, analytic derivative from the saved tanh):
   1.795 ms -> **0.550 ms** in isolation (0.31x, saves
   1.244 ms/step); records per step 36 -> 28.
-- **Tape vs Tensor** (Day 20, `examples/bench_tape_transformer.py`
-  + `examples/bench_tape_vs_tensor.py`): the tape leads on all
-  three graphs now — 1-block TinyGPT **0.83x** (tape 5.04 ms/step
-  vs Tensor 6.06 ms/step; Day 19: 0.85–0.89x), shallow MLP
-  **0.70x** (Day 19: 0.94–1.07x), deep MLP **0.60x** (Day 19:
-  2.35–2.52x — the fused C grads flipped it). Both engines still
-  reach the same final loss on every graph (gap 0.0000). The Day 17
-  reversal stands as a lesson: the tape's lead depends on which
-  engine got optimised most recently, and the numbers are
-  re-measured every day rather than assumed.
+- **Tape vs Tensor** (Day 21, `examples/bench_tape_transformer.py`
+  + `examples/bench_tape_vs_tensor.py`): the tape still leads on
+  all three graphs — 1-block TinyGPT **0.86x** (tape 3.86 ms/step
+  vs Tensor 4.49 ms/step; Day 20: 0.83x), shallow MLP **0.87x**
+  (Day 20: 0.70x), deep MLP **0.71x** (Day 20: 0.60x). Both
+  engines still reach the same final loss on every graph (gap
+  0.0000). The ratios moved up from Day 20 on single runs — the
+  Tensor engine also got faster this day (the C row-reduction
+  and `_from_raw` are Tensor-engine wins), so the lead narrows
+  even as both engines speed up; the Day 17 lesson stands: the
+  tape's lead depends on which engine got optimised most
+  recently, and the numbers are re-measured every day rather
+  than assumed.
 - **C forward + backward for plain `Tensor.__matmul__`** (Day 20):
   the forward is a new `matmul_fwd` kernel (A @ B, double
   accumulation in k order) and the backward is one
