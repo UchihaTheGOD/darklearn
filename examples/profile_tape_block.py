@@ -18,7 +18,11 @@ seq 8, single head, exact GELU, 30 steps). Two views, both printed:
    plus an isolated timing of the GELU alone, composed vs fused
    (forward + backward on an (8, 64) leaf, median of 30 reps
    after 5 warm-up, Day 20) so the fused op's saving is a
-   measured number, not a guess. A cProfile of
+   measured number, not a guess. Day 21 adds the same isolated
+   timing for every remaining Python backward branch at the
+   block's shapes (layernorm / softmax / GELU / gather / transpose
+   / tanh / add / mul, plus a matmul control whose grads are
+   already C) — the table that picks the next C kernel. A cProfile of
    one full tape step (forward + backward) is printed too.
 
     python3 examples/profile_tape_block.py
@@ -106,6 +110,82 @@ def build_step(A, ids, vocab, pos_flat, mask_flat, onehot_flat, scale):
     loss = (diff * diff).sum() / float((SEQ_LEN - 1) * vocab)
     fwd_s = time.perf_counter() - t0
     return loss, tape, leaves, {"leaf": leaf_s, "forward": fwd_s}
+
+
+def time_ops_isolated():
+    """Each remaining Python backward branch in isolation, at the
+    block's shapes — forward + backward, median of 30 reps after 5
+    warm-up, fresh tape each (same method as the GELU timing above).
+
+    Day 21: the block's backward is still 52.2% of the tape step
+    (3.25 ms/step, Day 20) and the matmul grads are already C, so
+    this table says which Python branch is the next C kernel —
+    layernorm / softmax / GELU / gather / transpose / tanh / add /
+    mul at (8, 16), (8, 8) or (8, 64), plus a matmul control (C
+    grads already) so the table's scale is honest. Returns a list
+    of (name, shape, fwd_ms, bwd_ms, records).
+    """
+    vals = [0.01 * ((i * 7) % 13 - 6) for i in range(384 * 16)]
+    ids = [0, 5, 2, 7, 1, 3, 6, 4]
+    warmup, reps = 5, 30
+
+    def time_one(setup, fn):
+        # setup(tape) builds the leaves (untimed, like the GELU
+        # helper); fn(*leaves) applies the op; the loss is (y*y).sum().
+        fwd, bwd = [], []
+        n_records = 0
+        for r in range(warmup + reps):
+            tape = Tape()
+            ins = setup(tape)
+            t0 = time.perf_counter()
+            y = fn(*ins)
+            loss = (y * y).sum()
+            f = time.perf_counter() - t0
+            t0 = time.perf_counter()
+            loss.backward()
+            b = time.perf_counter() - t0
+            if r >= warmup:
+                fwd.append(f)
+                bwd.append(b)
+            n_records = len(tape.records)
+        return (statistics.median(fwd), statistics.median(bwd),
+                n_records)
+
+    def one(n, shape):
+        return lambda t: (t.leaf(vals[:n], shape=shape),)
+
+    def two(n, shape):
+        return lambda t: (t.leaf(vals[:n], shape=shape),
+                          t.leaf(vals[:n], shape=shape))
+
+    ops = [
+        ("layernorm", "(8, 16)", one(128, (8, 16)),
+         lambda x: x.layer_norm()),
+        ("softmax", "(8, 8)", one(64, (8, 8)),
+         lambda x: x.softmax()),
+        ("gelu", "(8, 64)", one(512, (8, 64)),
+         lambda x: x.gelu()),
+        ("gather_rows", "(384, 16) -> (8, 16)",
+         lambda t: (t.leaf(vals, shape=(384, 16)),),
+         lambda x: x.gather_rows(ids)),
+        ("transpose", "(8, 16)", one(128, (8, 16)),
+         lambda x: x.transpose()),
+        ("tanh", "(8, 64)", one(512, (8, 64)),
+         lambda x: x.tanh()),
+        ("add", "(8, 64)", two(512, (8, 64)),
+         lambda x, y: x + y),
+        ("mul", "(8, 64)", two(512, (8, 64)),
+         lambda x, y: x * y),
+        ("matmul (C grads)", "(8, 16) @ (16, 16)",
+         lambda t: (t.leaf(vals[:128], shape=(8, 16)),
+                    t.leaf(vals[:256], shape=(16, 16))),
+         lambda x, w: x @ w),
+    ]
+    rows = []
+    for name, shape, setup, fn in ops:
+        f, b, n = time_one(setup, fn)
+        rows.append((name, shape, 1000 * f, 1000 * b, n))
+    return rows
 
 
 def time_gelu_isolated():
@@ -204,6 +284,19 @@ def main():
           f"  ({100 * f_total / (total / STEPS):.1f}% of one tape step)")
     print(f"  fused/composed: {f_total / c_total:.2f}x "
           f"(saves {1000 * (c_total - f_total):.3f} ms per step)")
+
+    rows = time_ops_isolated()
+    step_ms = 1000 * total / STEPS
+    print("\n== per-op backward in isolation, block shapes, "
+          "median of 30 reps after 5 warm-up ==")
+    print(f"  {'op':18s} {'shape':22s} {'fwd ms':>8} {'bwd ms':>8} "
+          f"{'records':>7}  {'bwd % of step':>13}")
+    for name, shape, f_ms, b_ms, n in sorted(rows, key=lambda r: -r[3]):
+        print(f"  {name:18s} {shape:22s} {f_ms:8.3f} {b_ms:8.3f} "
+              f"{n:7d}  {100 * b_ms / step_ms:12.1f}%")
+    top = max(rows, key=lambda r: r[3])
+    print(f"  biggest backward: {top[0]} at {top[3]:.3f} ms "
+          f"({100 * top[3] / step_ms:.1f}% of one {step_ms:.2f} ms step)")
 
     print("\n== cProfile: one full tape step (build + forward + backward) ==")
     pr = cProfile.Profile()

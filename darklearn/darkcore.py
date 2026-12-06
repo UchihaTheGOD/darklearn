@@ -499,6 +499,16 @@ def _reduce_grad_into(g, grad_shape, target_shape, pool):
         return buf, True
     if len(grad_shape) == 2 and len(target_shape) == 1:
         rows, cols = grad_shape
+        if C_AVAILABLE:
+            # Day 21: one C call for the column sums (double
+            # accumulation in row order, float32 store — the same
+            # rounding as the Python loop below). The pooled buffer
+            # is fully overwritten by the slice assignment (a C
+            # memcpy), so acquire_dirty is correct; the caller
+            # still releases it after _accum, as before.
+            buf = pool.acquire_dirty(cols)
+            buf[:] = reduce_rows_c(g, rows, cols)
+            return buf, True
         buf = pool.acquire(cols)  # zeroed: the rows are summed into it
         for r in range(rows):
             base = r * cols
@@ -652,6 +662,23 @@ class Tape:
                             pool.release(red)
             elif op == OP_MUL:
                 a, b = values[ins[0]], values[ins[1]]
+                if C_AVAILABLE and a.shape == out_t.shape \
+                        and b.shape == out_t.shape \
+                        and (a.requires_grad or b.requires_grad):
+                    # Day 21: one C call for both grads (grad_a =
+                    # G * B, grad_b = G * A) — the same kernel
+                    # Tensor.__mul__._bw uses (Day 19). Same-shape
+                    # only: a broadcast operand still needs the
+                    # expansion + reduction below. The C arrays are
+                    # fresh; _accum copies them, so nothing pooled
+                    # is involved and nothing is released.
+                    ga, gb = mul_grads_c(g, a._data, b._data,
+                                         out_t.numel)
+                    if a.requires_grad:
+                        self._accum(ins[0], ga)
+                    if b.requires_grad:
+                        self._accum(ins[1], gb)
+                    continue
                 # grad wrt a = g * b (expanded to out shape), then reduce;
                 # grad wrt b = g * a, likewise. The expansions and the
                 # products are pooled scratch, released after _accum

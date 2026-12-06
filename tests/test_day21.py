@@ -197,6 +197,134 @@ def test_from_raw_copy_on_write_still_holds():
     _close(c.grad.tolist(), [1.0, 1.0])
 
 
+# -- C mul grads + C row-reduction for the tape backward (slice 5) --------
+
+def _tape_run_mul(a_vals, b_vals, shape):
+    """(a * b).sum() on a fresh tape; returns (a.grad, b.grad)."""
+    tape = dc.Tape()
+    a = tape.leaf(list(a_vals), shape=shape)
+    b = tape.leaf(list(b_vals), shape=shape)
+    (a * b).sum().backward()
+    return list(a.grad), list(b.grad)
+
+
+def test_tape_mul_c_matches_python():
+    # Same grads through the tape mul backward whether the C path
+    # or the Python fallback runs (toggle dc.C_AVAILABLE).
+    import random
+    rng = random.Random(21)
+    for shape in ((2, 3), (8, 16), (8, 64)):
+        n = shape[0] * shape[1]
+        av = [rng.uniform(-2, 2) for _ in range(n)]
+        bv = [rng.uniform(-2, 2) for _ in range(n)]
+        c_grads = _tape_run_mul(av, bv, shape)
+        dc.C_AVAILABLE = False
+        try:
+            py_grads = _tape_run_mul(av, bv, shape)
+        finally:
+            dc.C_AVAILABLE = True
+        for cg, pg in zip(c_grads, py_grads):
+            _close(cg, pg, tol=1e-5)
+
+
+def test_tape_mul_uses_c_kernel():
+    # The same-shape tape mul backward calls mul_grads_c once;
+    # the broadcast case never does (it keeps the Python path).
+    calls = []
+    orig = dc.mul_grads_c
+
+    def spy(g, a, b, n):
+        calls.append(n)
+        return orig(g, a, b, n)
+
+    dc.mul_grads_c = spy
+    try:
+        ga, gb = _tape_run_mul([1.0, 2.0, 3.0, 4.0],
+                               [0.5, -1.0, 2.0, 0.5], (2, 2))
+        assert calls == [4], f"mul_grads_c calls: {calls}"
+        _close(ga, [0.5, -1.0, 2.0, 0.5])
+        _close(gb, [1.0, 2.0, 3.0, 4.0])
+        # Broadcast (2, 2) * (2,): no C call, grads still right.
+        calls.clear()
+        tape = dc.Tape()
+        a = tape.leaf([1.0, 2.0, 3.0, 4.0], shape=(2, 2))
+        b = tape.leaf([10.0, 20.0], shape=(2,))
+        (a * b).sum().backward()
+        assert calls == [], f"broadcast mul used C: {calls}"
+        _close(list(a.grad), [10.0, 20.0, 10.0, 20.0])
+        _close(list(b.grad), [4.0, 6.0])
+    finally:
+        dc.mul_grads_c = orig
+
+
+def test_tape_reduce_rows_uses_c():
+    # The tape bias-add backward (x + b, (8, 16) -> (16,)) calls
+    # reduce_rows_c once; C off gives the same grads.
+    calls = []
+    orig = dc.reduce_rows_c
+
+    def spy(g, rows, cols):
+        calls.append((rows, cols))
+        return orig(g, rows, cols)
+
+    dc.reduce_rows_c = spy
+    try:
+        tape = dc.Tape()
+        x = tape.leaf([0.5] * 128, shape=(8, 16))
+        b = tape.leaf([1.0] * 16, shape=(16,))
+        (x + b).sum().backward()
+        assert calls == [(8, 16)], f"reduce_rows_c calls: {calls}"
+        _close(list(b.grad), [8.0] * 16)
+    finally:
+        dc.reduce_rows_c = orig
+    dc.C_AVAILABLE = False
+    try:
+        tape = dc.Tape()
+        x = tape.leaf([0.5] * 128, shape=(8, 16))
+        b = tape.leaf([1.0] * 16, shape=(16,))
+        (x + b).sum().backward()
+        _close(list(b.grad), [8.0] * 16)
+    finally:
+        dc.C_AVAILABLE = True
+
+
+def _tape_gradcheck(fn, a_vals, b_vals, tol=1e-2):
+    """Numeric vs analytic grads for a tape function of two leaves."""
+    eps = 1e-3
+
+    def run(av, bv):
+        tape = dc.Tape()
+        a = tape.leaf(list(av), shape=(len(av),))
+        b = tape.leaf(list(bv), shape=(len(bv),))
+        loss = fn(a, b)
+        loss.backward()
+        return loss.item(), list(a.grad), list(b.grad)
+
+    val, ga, gb = run(a_vals, b_vals)
+    for which in (0, 1):
+        for i in range(len(a_vals) if which == 0 else len(b_vals)):
+            up = list(a_vals) if which == 0 else list(b_vals)
+            dn = list(up)
+            up[i] += eps
+            dn[i] -= eps
+            vp, _, _ = run(up, b_vals) if which == 0 else run(a_vals, up)
+            vm, _, _ = run(dn, b_vals) if which == 0 else run(a_vals, dn)
+            num = (vp - vm) / (2 * eps)
+            ana = ga[i] if which == 0 else gb[i]
+            assert abs(ana - num) < tol, (
+                f"grad mismatch leaf {which}[{i}]: analytic {ana}, "
+                f"numeric {num}")
+
+
+def test_tape_mul_gradcheck():
+    # Mul backward (C path) and mul + bias-add (C row reduction)
+    # both gradcheck.
+    _tape_gradcheck(lambda a, b: ((a * b) * (a * b)).sum(),
+                    [1.0, -2.0, 0.5], [0.5, 1.5, -1.0])
+    _tape_gradcheck(lambda a, b: ((a * b) + b).sum(),
+                    [1.0, -2.0, 0.5], [0.5, 1.5, -1.0])
+
+
 if __name__ == "__main__":
     test_c_reduce_rows_matches()
     print("test_c_reduce_rows_matches OK")
@@ -214,4 +342,12 @@ if __name__ == "__main__":
     print("test_from_raw_grads_parity_and_gradcheck OK")
     test_from_raw_copy_on_write_still_holds()
     print("test_from_raw_copy_on_write_still_holds OK")
+    test_tape_mul_c_matches_python()
+    print("test_tape_mul_c_matches_python OK")
+    test_tape_mul_uses_c_kernel()
+    print("test_tape_mul_uses_c_kernel OK")
+    test_tape_reduce_rows_uses_c()
+    print("test_tape_reduce_rows_uses_c OK")
+    test_tape_mul_gradcheck()
+    print("test_tape_mul_gradcheck OK")
     print("day21 tests OK")
