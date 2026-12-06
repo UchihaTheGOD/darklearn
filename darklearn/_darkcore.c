@@ -7,8 +7,9 @@
  * (``matmul_t_grads``), which ``Tensor.matmul_t``'s backward uses,
  * and the ``matmul_t`` forward itself (A @ B.T, no transposed copy),
  * plus the two elementwise products a mul backward needs
- * (``mul_grads``: G * B and G * A in one call) and the in-place
- * grad accumulation (``accum``: dst[i] += src[i]).
+ * (``mul_grads``: G * B and G * A in one call), the in-place
+ * grad accumulation (``accum``: dst[i] += src[i]), and the column
+ * sums a broadcast grad reduction needs (``reduce_rows``).
  * No external libraries, only the C stdlib and the CPython C API.
  *
  * Inputs/outputs cross the boundary as raw float32 bytes: the Python
@@ -500,6 +501,57 @@ darkcore_mul_grads(PyObject *self, PyObject *args)
     return res;
 }
 
+/* --- row reduction ------------------------------------------------------ */
+/* reduce_rows(g, rows, cols) -> bytes
+ * Column sums of a (rows, cols) float32 grad: out[c] = sum_r g[r*cols+c].
+ * The (m, n) -> (n,) broadcast reduction ``Tensor._reduce_grad`` does
+ * for a bias grad — Day 21's profile made it the cost inside
+ * ``_reduce_grad`` (0.339s of 29,244 calls per tiny-LM epoch, 8,442
+ * row-reductions, dominant shape (8, 16)). Each column sum accumulates
+ * in double in row order — the same order as the Python loop
+ * (``summed[c] += float(g[r*cols+c])``) — stored as float32, so results
+ * match the Python loop to float32 rounding. Zero-size inputs return
+ * empty bytes.
+ */
+static PyObject *
+darkcore_reduce_rows(PyObject *self, PyObject *args)
+{
+    PyObject *g_obj;
+    Py_ssize_t rows, cols;
+    if (!PyArg_ParseTuple(args, "Onn", &g_obj, &rows, &cols))
+        return NULL;
+    if (rows < 0 || cols < 0) {
+        PyErr_SetString(PyExc_ValueError, "rows and cols must be >= 0");
+        return NULL;
+    }
+
+    Py_buffer g_buf;
+    if (get_float_buffer(g_obj, &g_buf, "g") < 0) return NULL;
+    if (check_len(&g_buf, rows * cols, "g") < 0) {
+        PyBuffer_Release(&g_buf);
+        return NULL;
+    }
+
+    PyObject *out = PyBytes_FromStringAndSize(
+        NULL, cols * (Py_ssize_t)sizeof(float));
+    if (out == NULL) {
+        PyBuffer_Release(&g_buf);
+        return NULL;
+    }
+    float *g = (float *)g_buf.buf;
+    float *s = (float *)PyBytes_AS_STRING(out);
+
+    for (Py_ssize_t c = 0; c < cols; c++) {
+        double acc = 0.0;
+        for (Py_ssize_t r = 0; r < rows; r++)
+            acc += (double)g[r * cols + c];
+        s[c] = (float)acc;
+    }
+
+    PyBuffer_Release(&g_buf);
+    return out;
+}
+
 /* --- in-place accumulation -------------------------------------------- */
 /* accum(dst, src) -> None
  * In-place ``dst[i] += src[i]`` over len(dst) float32 elements.
@@ -747,6 +799,9 @@ static PyMethodDef DarkcoreMethods[] = {
     {"mul_grads", darkcore_mul_grads, METH_VARARGS,
      "mul_grads(g, a, b, n) -> (bytes, bytes): "
      "grad_a = G * B, grad_b = G * A for a same-shape mul backward."},
+    {"reduce_rows", darkcore_reduce_rows, METH_VARARGS,
+     "reduce_rows(g, rows, cols) -> bytes: column sums of a "
+     "(rows, cols) grad, the (m, n) -> (n,) broadcast reduction."},
     {"accum", darkcore_accum, METH_VARARGS,
      "accum(dst, src) -> None: in-place dst[i] += src[i] over "
      "float32 buffers of the same length."},

@@ -32,6 +32,7 @@ try:
     from .darkcore import matmul_grads_c as _matmul_grads_c
     from .darkcore import matmul_t_grads_c as _matmul_t_grads_c
     from .darkcore import mul_grads_c as _mul_grads_c
+    from .darkcore import reduce_rows_c as _reduce_rows_c
     from .darkcore import accum_into_c as _accum_into_c
 except Exception:  # pragma: no cover - C core missing / old build
     _C_AVAILABLE = False
@@ -40,6 +41,7 @@ except Exception:  # pragma: no cover - C core missing / old build
     _matmul_grads_c = None
     _matmul_t_grads_c = None
     _mul_grads_c = None
+    _reduce_rows_c = None
     _accum_into_c = None
 
 Number = Union[int, float]
@@ -535,6 +537,15 @@ class Tensor:
             return Tensor([sum(float(x) for x in grad._data)], shape=())
         if len(grad.shape) == 2 and len(target_shape) == 1:
             rows, cols = grad.shape
+            if _C_AVAILABLE:
+                # Day 21: one C call for the column sums (double
+                # accumulation in row order, float32 store — the
+                # same rounding as the Python loop below). The
+                # profile made this branch the cost inside
+                # _reduce_grad (0.339s of 29,244 calls per epoch,
+                # 8,442 row-reductions, dominant shape (8, 16)).
+                return Tensor(_reduce_rows_c(grad._data, rows, cols),
+                              shape=target_shape)
             summed = [0.0] * cols
             for r in range(rows):
                 for c in range(cols):

@@ -389,6 +389,27 @@ def mul_grads_c(g, a, b, n: int):
     return ga, gb
 
 
+def reduce_rows_c(g, rows: int, cols: int):
+    """Column sums of a (rows, cols) grad via the C core.
+
+    ``g`` is the upstream grad, flat row-major, ``rows * cols``
+    elements. Returns an ``array('f')`` of ``cols`` column sums:
+    ``out[c] = sum_r g[r * cols + c]``. One Python->C crossing,
+    each column accumulated in double in row order and stored as
+    float32 — matches ``Tensor._reduce_grad``'s Python loop to
+    float32 rounding. Raises if C is unavailable. The caller only
+    uses this kernel for the (m, n) -> (n,) broadcast reduction
+    (a bias grad); the same-shape and scalar cases never reach it.
+    """
+    if not C_AVAILABLE:
+        raise RuntimeError("C core not built — run scripts/build_c.py, "
+                           "or use the pure-Python _reduce_grad instead")
+    raw = _C.reduce_rows(g, rows, cols)
+    out = array("f")
+    out.frombytes(raw)
+    return out
+
+
 def accum_into_c(dst, src):
     """In-place ``dst[i] += src[i]`` via the C core.
 
