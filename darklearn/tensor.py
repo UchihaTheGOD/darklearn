@@ -1154,10 +1154,16 @@ class Tensor:
 
             def _bw1():
                 if out.grad is not None and self.requires_grad:
-                    g = [0.0] * self.numel
+                    # Day 22: the grad array is built directly and
+                    # wrapped with _from_raw — the scatter list comp
+                    # stays, but the Tensor.__init__ call goes (this
+                    # was 6,432 constructions/epoch, 9.3% of the
+                    # backward total). The array is fresh, so _accum
+                    # may take ownership of it (Day 14 rule).
+                    g = array("f", bytes(4 * self.numel))
                     for i in range(length):
                         g[start + i] = float(out.grad._data[i])
-                    self._accum(Tensor(g, shape=self.shape))
+                    self._accum(Tensor._from_raw(g, self.shape))
             out._backward = _bw1
             return out
         if len(self.shape) == 2:
@@ -1186,7 +1192,10 @@ class Tensor:
 
             def _bw2():
                 if out.grad is not None and self.requires_grad:
-                    g = [0.0] * self.numel
+                    # Day 22: same _from_raw treatment as _bw1 (the
+                    # 2-d scatter keeps its list-free index loops;
+                    # only the Tensor.__init__ call is removed).
+                    g = array("f", bytes(4 * self.numel))
                     if dim == 0:
                         for r in range(length):
                             for c in range(cols):
@@ -1197,7 +1206,7 @@ class Tensor:
                             for c in range(length):
                                 g[r * cols + start + c] = float(
                                     out.grad._data[r * length + c])
-                    self._accum(Tensor(g, shape=self.shape))
+                    self._accum(Tensor._from_raw(g, self.shape))
             out._backward = _bw2
             return out
         raise ValueError("narrow only supports 1-d / 2-d tensors")
