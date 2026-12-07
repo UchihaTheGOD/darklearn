@@ -39,6 +39,14 @@ before/after numbers are comparable:
   top sink (1.71s own over 3,216 calls — SDPA's ``weights @ v``
   and the MHA out-projection), so these sections are the
   numbers that decide whether the C paths move the epoch.
+- one fused tape GELU (Day 22): the fused GELU backward's
+  Python loop vs one C ``gelu_grads`` call (the analytic
+  derivative from the saved tanh), A/B'd by toggling
+  ``darkcore.C_AVAILABLE``. Day 21's per-op tape table made
+  the GELU backward the biggest remaining Python branch in a
+  tape TransformerBlock step (0.166 ms in isolation, 4.2% of
+  a 3.94 ms step) — this section is the number that decides
+  whether the C grads close that gap.
 
     python3 examples/bench_backward.py
 
@@ -164,6 +172,27 @@ def _time_reduce_rows(m, n, reps):
     for _ in range(reps):
         b.zero_grad()
         (x + b).sum().backward()
+    return (time.perf_counter() - t0) / reps * 1000.0
+
+
+def _time_gelu(m, n, reps):
+    """Forward + backward of one fused tape GELU, ms per call.
+
+    The Day 22 C kernel (``gelu_grads``: the analytic derivative in
+    one call) vs the Python loop in ``Tape.backward``'s OP_GELU
+    branch. The loss is ``gelu(a).sum()`` on purpose: the sum
+    backward has no C kernel, so only the GELU backward differs
+    between the two sides. The caller toggles
+    ``darkcore.C_AVAILABLE`` to A/B it in one process.
+    """
+    import random
+    rng = random.Random(22)
+    x_vals = [rng.uniform(-2, 2) for _ in range(m * n)]
+    t0 = time.perf_counter()
+    for _ in range(reps):
+        tape = Tape()
+        a = tape.leaf(x_vals, shape=(m, n))
+        a.gelu().sum().backward()
     return (time.perf_counter() - t0) / reps * 1000.0
 
 
@@ -398,6 +427,23 @@ def main():
             ms_py = _time_reduce_rows(m, n, reps)
         finally:
             tensor_mod._C_AVAILABLE = True
+        print(f"  ({m},{n}): {ms_c:>9.3f} {ms_py:>9.3f} "
+              f"{ms_py / ms_c:>7.2f}x")
+    print("\nfused tape GELU forward+backward (ms/call, C vs Python):")
+    print(f"  {'shape':>18} {'C':>9} {'Python':>9} {'speedup':>8}")
+    for (m, n), reps in [((8, 16), 200), ((8, 64), 100),
+                         ((64, 64), 50)]:
+        if not dc.C_AVAILABLE:
+            print("  C core not built — Python numbers only")
+            ms_py = _time_gelu(m, n, reps)
+            print(f"  ({m},{n}): {ms_py:>9.3f} (Python only)")
+            continue
+        ms_c = _time_gelu(m, n, reps)
+        dc.C_AVAILABLE = False  # force the Python GELU backward
+        try:
+            ms_py = _time_gelu(m, n, reps)
+        finally:
+            dc.C_AVAILABLE = True
         print(f"  ({m},{n}): {ms_c:>9.3f} {ms_py:>9.3f} "
               f"{ms_py / ms_c:>7.2f}x")
     print("OK — backward benchmark complete.")

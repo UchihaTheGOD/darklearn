@@ -27,7 +27,7 @@ from .darkcore import (Tape, CoreTensor, BufferPool, matmul_tiled,
                        matmul_rows, matmul, matmul_t_c, matmul_fwd_c,
                        matmul_grads_c,
                        matmul_t_grads_c, mul_grads_c, accum_into_c,
-                       reduce_rows_c,
+                       reduce_rows_c, gelu_grads_c,
                        fused_linear_relu,
                        fused_sgd_step, fused_sgd_step_py,
                        fused_sgd_step_c, C_AVAILABLE, c_available)
@@ -51,7 +51,7 @@ __all__ = [
     "state_dict", "load_state_dict", "tokenizer_state",
     "load_tokenizer_state", "save_checkpoint", "load_checkpoint",
     "Tape", "CoreTensor", "BufferPool", "matmul_tiled", "matmul_rows",
-    "matmul", "matmul_t_c", "matmul_fwd_c", "matmul_grads_c", "matmul_t_grads_c", "mul_grads_c", "accum_into_c", "reduce_rows_c", "fused_linear_relu", "fused_sgd_step", "fused_sgd_step_py",
+    "matmul", "matmul_t_c", "matmul_fwd_c", "matmul_grads_c", "matmul_t_grads_c", "mul_grads_c", "accum_into_c", "reduce_rows_c", "gelu_grads_c", "fused_linear_relu", "fused_sgd_step", "fused_sgd_step_py",
     "fused_sgd_step_c",
     "C_AVAILABLE", "c_available",
 ]

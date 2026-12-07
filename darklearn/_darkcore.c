@@ -9,7 +9,10 @@
  * plus the two elementwise products a mul backward needs
  * (``mul_grads``: G * B and G * A in one call), the in-place
  * grad accumulation (``accum``: dst[i] += src[i]), and the column
- * sums a broadcast grad reduction needs (``reduce_rows``).
+ * sums a broadcast grad reduction needs (``reduce_rows``), plus the
+ * one grad a fused GELU backward needs (``gelu_grads``: the analytic
+ * derivative from the upstream grad, the live input and the saved
+ * tanh(u) values).
  * No external libraries, only the C stdlib and the CPython C API.
  *
  * Inputs/outputs cross the boundary as raw float32 bytes: the Python
@@ -501,6 +504,83 @@ darkcore_mul_grads(PyObject *self, PyObject *args)
     return res;
 }
 
+/* --- GELU grad -------------------------------------------------------- */
+/* gelu_grads(g, x, t, n, c, a) -> bytes
+ * The one grad a fused tape GELU backward needs, given the upstream
+ * grad G, the live input X and the tanh(u) values T saved by forward:
+ *   grad = G * (0.5*(1+T) + 0.5*X*(1-T^2)*c*(1+3*a*X^2))
+ * — the analytic derivative of exact-tanh GELU, 0.5*x*(1+tanh(u)),
+ * u = c*(x+a*x^3), with c = sqrt(2/pi) and a = 0.044715 passed in
+ * from Python (the same constants as nn.GELU) so this file keeps no
+ * copy of them. Day 21's profile made the GELU backward the biggest
+ * remaining Python branch in a tape TransformerBlock step (0.166 ms
+ * in isolation, 4.2% of a 3.94 ms step). Computed in double and
+ * stored as float32 — the same rounding as the Python loop in
+ * Tape.backward's OP_GELU branch. Zero-size inputs return empty
+ * bytes.
+ */
+static PyObject *
+darkcore_gelu_grads(PyObject *self, PyObject *args)
+{
+    PyObject *g_obj, *x_obj, *t_obj;
+    Py_ssize_t n;
+    double c, a;
+    if (!PyArg_ParseTuple(args, "OOOndd", &g_obj, &x_obj, &t_obj,
+                          &n, &c, &a))
+        return NULL;
+    if (n < 0) {
+        PyErr_SetString(PyExc_ValueError, "n must be >= 0");
+        return NULL;
+    }
+
+    Py_buffer g_buf, x_buf, t_buf;
+    if (get_float_buffer(g_obj, &g_buf, "g") < 0) return NULL;
+    if (get_float_buffer(x_obj, &x_buf, "x") < 0) {
+        PyBuffer_Release(&g_buf);
+        return NULL;
+    }
+    if (get_float_buffer(t_obj, &t_buf, "t") < 0) {
+        PyBuffer_Release(&g_buf);
+        PyBuffer_Release(&x_buf);
+        return NULL;
+    }
+    if (check_len(&g_buf, n, "g") < 0 ||
+        check_len(&x_buf, n, "x") < 0 ||
+        check_len(&t_buf, n, "t") < 0) {
+        PyBuffer_Release(&g_buf);
+        PyBuffer_Release(&x_buf);
+        PyBuffer_Release(&t_buf);
+        return NULL;
+    }
+
+    PyObject *out = PyBytes_FromStringAndSize(
+        NULL, n * (Py_ssize_t)sizeof(float));
+    if (out == NULL) {
+        PyBuffer_Release(&g_buf);
+        PyBuffer_Release(&x_buf);
+        PyBuffer_Release(&t_buf);
+        return NULL;
+    }
+    float *g = (float *)g_buf.buf;
+    float *x = (float *)x_buf.buf;
+    float *t = (float *)t_buf.buf;
+    float *s = (float *)PyBytes_AS_STRING(out);
+
+    for (Py_ssize_t i = 0; i < n; i++) {
+        double xi = (double)x[i];
+        double ti = (double)t[i];
+        s[i] = (float)((double)g[i]
+                       * (0.5 * (1.0 + ti)
+                          + 0.5 * xi * (1.0 - ti * ti)
+                          * c * (1.0 + 3.0 * a * xi * xi)));
+    }
+
+    PyBuffer_Release(&g_buf);
+    PyBuffer_Release(&x_buf);
+    PyBuffer_Release(&t_buf);
+    return out;
+}
+
 /* --- row reduction ------------------------------------------------------ */
 /* reduce_rows(g, rows, cols) -> bytes
  * Column sums of a (rows, cols) float32 grad: out[c] = sum_r g[r*cols+c].
@@ -799,6 +879,10 @@ static PyMethodDef DarkcoreMethods[] = {
     {"mul_grads", darkcore_mul_grads, METH_VARARGS,
      "mul_grads(g, a, b, n) -> (bytes, bytes): "
      "grad_a = G * B, grad_b = G * A for a same-shape mul backward."},
+    {"gelu_grads", darkcore_gelu_grads, METH_VARARGS,
+     "gelu_grads(g, x, t, n, c, a) -> bytes: "
+     "the exact-tanh GELU grad from the upstream grad, the live "
+     "input and the saved tanh(u) values."},
     {"reduce_rows", darkcore_reduce_rows, METH_VARARGS,
      "reduce_rows(g, rows, cols) -> bytes: column sums of a "
      "(rows, cols) grad, the (m, n) -> (n,) broadcast reduction."},

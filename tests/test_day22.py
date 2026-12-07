@@ -80,6 +80,123 @@ def test_narrow_fanout_no_aliasing():
     assert a.grad.tolist()[0][0] == 1.0
 
 
+# -- C GELU grads for the tape backward (slice 2) -----------------------------
+
+def _py_gelu_grad(g, x, t):
+    import math
+    c = math.sqrt(2.0 / math.pi)
+    a = 0.044715
+    return [gi * (0.5 * (1.0 + ti)
+                  + 0.5 * xi * (1.0 - ti * ti)
+                  * c * (1.0 + 3.0 * a * xi * xi))
+            for gi, xi, ti in zip(g, x, t)]
+
+
+def _tape_gelu_grads(x_vals, g_vals):
+    # Run a tape GELU backward and return the leaf grad (the loss
+    # multiplies the GELU output by the given upstream grads via a
+    # second leaf, so the grad is exactly gelu'(x) * g).
+    import math
+    tape = dc.Tape()
+    a = tape.leaf(list(x_vals), shape=(len(x_vals),))
+    w = tape.leaf(list(g_vals), shape=(len(g_vals),))
+    (a.gelu() * w).sum().backward()
+    return list(a.grad)
+
+
+def test_c_gelu_grads_matches():
+    # Kernel vs the Python formula — hand values, random values,
+    # and the zero-size case. Double accumulation in C, stored
+    # float32, so results match to float32 rounding.
+    import math
+    import random
+    c = math.sqrt(2.0 / math.pi)
+    a = 0.044715
+    x = [0.5, -1.0, 1.5, 0.0, -2.5, 2.5]
+    t = [math.tanh(c * (v + a * v ** 3)) for v in x]
+    g = [1.0, 2.0, -1.0, 0.5, -0.5, 3.0]
+    got = list(dc.gelu_grads_c(array("f", g), array("f", x),
+                               array("f", t), len(x)))
+    _close(got, _py_gelu_grad(g, x, t), tol=1e-6)
+    rng = random.Random(22)
+    for n in (8, 64, 512):
+        x = [rng.uniform(-3, 3) for _ in range(n)]
+        t = [math.tanh(c * (v + a * v ** 3)) for v in x]
+        g = [rng.uniform(-2, 2) for _ in range(n)]
+        got = list(dc.gelu_grads_c(array("f", g), array("f", x),
+                                   array("f", t), n))
+        _close(got, _py_gelu_grad(g, x, t), tol=1e-5)
+    assert list(dc.gelu_grads_c(array("f", []), array("f", []),
+                                array("f", []), 0)) == []
+
+
+def test_gelu_backward_uses_c_kernel():
+    # The fused GELU record's backward calls gelu_grads_c once;
+    # the same grads come back from the Python path when the C
+    # core is switched off. Grads are checked against the analytic
+    # formula, not just against each other.
+    calls = []
+    orig = dc.gelu_grads_c
+
+    def spy(g, x, t, n):
+        calls.append(n)
+        return orig(g, x, t, n)
+
+    dc.gelu_grads_c = spy
+    try:
+        x_vals = [0.5, -1.0, 1.5, 0.0]
+        g_vals = [1.0, 2.0, -1.0, 0.5]
+        ga = _tape_gelu_grads(x_vals, g_vals)
+        assert calls == [4], f"gelu_grads_c calls: {calls}"
+        import math
+        c = math.sqrt(2.0 / math.pi)
+        a = 0.044715
+        t = [math.tanh(c * (v + a * v ** 3)) for v in x_vals]
+        _close(ga, _py_gelu_grad(g_vals, x_vals, t), tol=1e-6)
+        # Python path (C off): same grads, no kernel call.
+        calls.clear()
+        dc.C_AVAILABLE = False
+        try:
+            ga_py = _tape_gelu_grads(x_vals, g_vals)
+        finally:
+            dc.C_AVAILABLE = True
+        assert calls == [], f"Python path used C: {calls}"
+        _close(ga_py, ga, tol=1e-6)
+    finally:
+        dc.gelu_grads_c = orig
+
+
+def test_c_gelu_grads_gradcheck():
+    # Numeric vs analytic grads through the C GELU backward
+    # (same helper shape as Day 18's _tape_gradcheck_1).
+    eps = 1e-3
+
+    def run(av, use_c):
+        dc.C_AVAILABLE = use_c
+        try:
+            tape = dc.Tape()
+            a = tape.leaf(list(av), shape=(len(av),))
+            loss = (a.gelu() * a.gelu()).sum()
+            loss.backward()
+            return loss.item(), list(a.grad)
+        finally:
+            dc.C_AVAILABLE = True
+
+    a_vals = [0.5, -1.0, 1.5]
+    for use_c in (True, False):
+        val, ga = run(a_vals, use_c)
+        for i in range(len(a_vals)):
+            up = list(a_vals)
+            dn = list(a_vals)
+            up[i] += eps
+            dn[i] -= eps
+            v_up, _ = run(up, use_c)
+            v_dn, _ = run(dn, use_c)
+            num = (v_up - v_dn) / (2 * eps)
+            assert abs(num - ga[i]) <= 1e-2, \
+                f"use_c={use_c} i={i}: numeric {num} vs analytic {ga[i]}"
+
+
 if __name__ == "__main__":
     test_narrow_backward_uses_from_raw()
     print("test_narrow_backward_uses_from_raw OK")
@@ -87,4 +204,10 @@ if __name__ == "__main__":
     print("test_narrow_grads_parity_and_gradcheck OK")
     test_narrow_fanout_no_aliasing()
     print("test_narrow_fanout_no_aliasing OK")
+    test_c_gelu_grads_matches()
+    print("test_c_gelu_grads_matches OK")
+    test_gelu_backward_uses_c_kernel()
+    print("test_gelu_backward_uses_c_kernel OK")
+    test_c_gelu_grads_gradcheck()
+    print("test_c_gelu_grads_gradcheck OK")
     print("day22 tests OK")

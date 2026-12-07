@@ -389,6 +389,30 @@ def mul_grads_c(g, a, b, n: int):
     return ga, gb
 
 
+def gelu_grads_c(g, x, t, n: int):
+    """The exact-tanh GELU grad via the C core.
+
+    ``g`` is the upstream grad, ``x`` the live input, ``t`` the
+    tanh(u) values saved by forward — all three flat row-major,
+    ``n`` elements. Returns an ``array('f')``:
+    ``grad = g * (0.5*(1+t) + 0.5*x*(1-t^2)*c*(1+3*a*x^2))``
+    with ``c = sqrt(2/pi)`` and ``a = 0.044715`` — the same
+    constants (``_GELU_C`` / ``_GELU_A``) as ``nn.GELU`` and the
+    Python loop in ``Tape.backward``'s OP_GELU branch. One
+    Python->C crossing, computed in double and stored as float32 —
+    matches that Python loop to float32 rounding. Raises if C is
+    unavailable. The caller only uses this kernel for the fused
+    GELU record (the composed GELU has no single saved tanh).
+    """
+    if not C_AVAILABLE:
+        raise RuntimeError("C core not built — run scripts/build_c.py, "
+                           "or use the pure-Python GELU backward instead")
+    raw = _C.gelu_grads(g, x, t, n, _GELU_C, _GELU_A)
+    out = array("f")
+    out.frombytes(raw)
+    return out
+
+
 def reduce_rows_c(g, rows: int, cols: int):
     """Column sums of a (rows, cols) grad via the C core.
 
@@ -941,6 +965,15 @@ class Tape:
                     # input (immutable during backward — same
                     # pattern as tanh).
                     t = saved
+                    if C_AVAILABLE:
+                        # Day 22: one C call for the whole grad.
+                        # The C array is fresh, so _accum copies it
+                        # (same as the matmul branch) — no pool
+                        # buffer is needed. The Python loop below
+                        # stays as the fallback.
+                        gx = gelu_grads_c(g, v._data, t, v.numel)
+                        self._accum(ins[0], gx)
+                        continue
                     xd = v._data
                     buf = pool.acquire_dirty(v.numel)
                     for i in range(v.numel):
@@ -1467,7 +1500,8 @@ __all__ = [
     "BufferPool", "Tape", "CoreTensor",
     "matmul_tiled", "matmul_tiled_into", "matmul_rows", "matmul_rows_into",
     "matmul_c", "matmul", "matmul_t_c", "matmul_fwd_c", "matmul_grads_c",
-    "matmul_t_grads_c", "mul_grads_c", "accum_into_c",
+    "matmul_t_grads_c", "mul_grads_c", "gelu_grads_c", "reduce_rows_c",
+    "accum_into_c",
     "fused_linear_relu_raw", "fused_linear_relu_c", "fused_linear_relu",
     "fused_sgd_step", "fused_sgd_step_py", "fused_sgd_step_c",
 ]
