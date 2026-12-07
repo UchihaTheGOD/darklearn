@@ -78,6 +78,7 @@ checkpoint callback) for full working versions.
 Optimisation is profile-guided: `examples/profile_train_step.py`
 (cProfile + a wall-clock phase split),
 `examples/profile_backward.py` (backward alone, per-batch
+timers), `examples/profile_forward.py` (forward alone, per-batch
 timers), `examples/profile_tape_block.py` (the tape step's
 phases + record census), and `examples/audit_tensor_churn.py`
 (Tensor constructions per epoch) decide what gets optimised, and
@@ -154,7 +155,18 @@ controlled ones.
   fixed by the C kernel below. Constructions per epoch:
   **69,048** (audit; was 105,195), and the audit and the profile
   script now agree to within 51 calls after a labelling fix
-  (see PROGRESS.md Day 21).
+  (see PROGRESS.md Day 21). **Day 22:** the epoch is **3.96s**
+  (`profile_backward.py`: forward 2.16s, backward 1.10s,
+  27.7%, clip+step 0.70s) and **3.88s**
+  (`profile_train_step.py`: forward 2.12s, backward+clip+step
+  1.76s) — slower in absolute terms than Day 21's 3.66s because
+  the shared VM is slower today (the tape benches are slower too),
+  but the split is unchanged: forward is still the majority and
+  backward's share is flat (28.6% -> 27.7%).
+  `Tensor.__init__` inside backward fell 21,006 -> **14,574**
+  calls in the profiled region — exactly the 6,432 narrow grads
+  slice 1 removed. Constructions per epoch: **62,616** (audit;
+  was 69,048).
 - **C row-reduction** (Day 21): one C call for the column sums a
   broadcast grad reduction needs (`reduce_rows`: out[c] =
   sum_r g[r*cols+c], double accumulation in row order).
@@ -185,6 +197,42 @@ controlled ones.
   `examples/profile_tape_block.py` now says the biggest
   remaining Python branch is the fused GELU backward
   (0.166 ms, 4.2% of a 3.94 ms step) — the Day 22 lead.
+- **``narrow._bw`` via ``_from_raw``** (Day 22): the narrow
+  backward's grad scatter is built as a zeroed `array('f')`
+  directly and wrapped with `_from_raw` instead of going
+  through `Tensor.__init__` (the scatter loops stay — only the
+  construction goes). Audit: **69,048 -> 62,616**
+  constructions/epoch (-6,432, exactly the `bw:Tensor.narrow`
+  site); `Tensor.__init__` inside backward 21,006 -> 14,574 in
+  the profiled region. The next site of the same shape is
+  `__getitem__._bw2` (804 calls) — a Day 23 candidate.
+- **C GELU grads for the tape** (Day 22): one C call
+  (`gelu_grads`: the analytic derivative from the upstream grad,
+  the live input and the saved tanh, constants passed in from
+  Python so the kernel keeps no copy of them) for the fused
+  GELU backward. `bench_backward.py`: forward+backward per GELU
+  call **1.13x** at (8,16), **1.55x** at (8,64), **1.58x** at
+  (64,64) — modest, because the forward's Python tanh loop
+  dominates the op; the backward alone is the win (isolated
+  GELU backward 0.166 -> **0.038 ms** in the per-op table, and
+  the fused GELU is **0.32x** the composed cost in isolation).
+  The tape block step did not move outside noise (3.94 ->
+  4.08 ms/step; backward 1.13 -> 1.14 ms/step) — one 0.13 ms
+  saving is inside the step timer's run-to-run variation. The
+  biggest remaining Python branch in the tape block is now
+  **tanh** (0.106 ms, 2.6% of the step).
+- **Forward profile** (Day 22,
+  `examples/profile_forward.py`): forward is **56.0%** of the
+  epoch (2.04s of 3.63s; backward 0.96s, 26.3%). The top
+  own-time sink in forward is **`_broadcast_add`** — **0.554s**
+  over 16,029 calls, the (m, n) + (n,) bias-add expansion —
+  then `Tensor.__init__` (0.442s own over 47,889 forward
+  constructions, 76% of the epoch's total) and `__add__`
+  (0.320s own over 13,215 calls). `GELU.forward` is 0.585s
+  cumulative over 804 calls (its tanh is a Python loop) and
+  `narrow` 0.388s cumulative over 6,432 calls. The Day 23 lead
+  is the broadcast-add path (a C bias-add, the same shape as
+  the row-reduction win) and the GELU forward.
 - **C elementwise-mul grads** (Day 19): one C call for both grads
   of a same-shape `a * b` backward (`mul_grads`: G * B and G * A).
   `bench_backward.py`: 1.7–1.9x per mul call vs the Python list
