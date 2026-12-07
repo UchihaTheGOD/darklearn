@@ -2655,3 +2655,201 @@ tokenizer checkpoints)
    push had not landed and was safely retried — it then
    succeeded as `bf1b352e` (same pattern as Days 6/12/14/15/
    16/18).
+
+## Day 22 — 2026-12-07 — v0.1.0-day22 (Month 6 — narrow `_from_raw`,
+C GELU grads, forward profile)
+
+### Built
+- `Tensor.narrow` backward via `_from_raw`
+  (`darklearn/tensor.py`): `_bw1` / `_bw2` build the grad
+  scatter as a zeroed `array("f", bytes(4 * numel))` directly
+  and wrap it with `Tensor._from_raw` — the scatter loops stay,
+  only the `Tensor.__init__` call goes. The array is fresh, so
+  `_accum` may take ownership of it (Day 14 rule).
+- C GELU grads (`darklearn/_darkcore.c` + `darklearn/darkcore.py`):
+  new `gelu_grads(g, x, t, n, c, a)` kernel returning the analytic
+  derivative `g * (0.5*(1+t) + 0.5*x*(1-t^2)*c*(1+3*a*x^2))` in
+  one call — the constants come in from Python (`_GELU_C` /
+  `_GELU_A`), so the kernel keeps no copy of them. `gelu_grads_c`
+  wrapper + export (also added `gelu_grads_c` to
+  `darklearn/__init__.py`; the same edit put the previously
+  missing `reduce_rows_c` into `darkcore.__all__`).
+  `Tape.backward`'s OP_GELU branch uses it when the C core is
+  built — the C array is fresh, so `_accum` copies it and no
+  pool buffer is needed (same as the matmul branch). The Python
+  loop stays as the fallback.
+- `examples/profile_forward.py`: forward-phase profiler
+  (per-batch phase timers + cProfile enabled only around
+  forward+loss, filtered forward-machinery view), mirroring
+  `examples/profile_backward.py`.
+- `examples/bench_backward.py`: GELU section (C vs Python A/B by
+  toggling `darkcore.C_AVAILABLE`; the loss is `gelu(a).sum()` so
+  only the GELU backward differs — see Bugs fixed).
+- README "Performance" section updated to the Day 22 numbers.
+  `__version__` bumped to `0.1.0-day22`.
+- `tests/test_day22.py`: 6 new tests.
+
+### Measured results (2026-12-07, Python 3.12.3, gcc 13.3, local VM)
+- **Audit — after the narrow fix:** **62,616** constructions/epoch
+  (was 69,048, **-6,432** — exactly the `bw:Tensor.narrow` site,
+  gone from the table); detach 51, `_flatten` 504, graph nodes
+  45,126 — all unchanged otherwise.
+- **C GELU grads** (`bench_backward.py`, forward+backward per call,
+  same-process A/B): (8,16) 0.084 vs 0.095 ms Python (**1.13x**);
+  (8,64) 0.230 vs 0.355 (**1.55x**); (64,64) 1.746 vs 2.764
+  (**1.58x**). The kernel matches the Python formula to 1.6e-08.
+  Isolated GELU backward (per-op table): **0.038 ms** (Day 21:
+  0.166 ms); fused GELU in isolation 0.347 ms total (forward
+  0.286 + backward 0.061) vs composed 1.072 ms — **0.32x**
+  (Day 20: 0.33x, Day 18: 0.31x — consistent).
+- **Tape-block profile** (`profile_tape_block.py`, 30 steps):
+  **4.08 ms/step** (Day 21: 3.94); leaves 0.17 ms (4.2%),
+  forward 2.53 ms (62.0%), backward **1.14 ms (28.0%**,
+  Day 21: 1.13 / 28.8%), step 0.24 ms. The biggest remaining
+  Python branch is now **tanh at 0.106 ms** (2.6% of the step),
+  then layernorm 0.070, mul 0.064; gelu 0.038.
+- **Forward profile** (`profile_forward.py`, one epoch,
+  3.63s): forward + loss **2.04s (56.0%**, Day 21: 1.97s /
+  53.7%), `loss.backward()` 0.96s (26.3%), clip+step 0.64s
+  (17.7%). cProfile on forward only (3.296s under the
+  profiler): top own-time sink is **`_broadcast_add` —
+  0.554s over 16,029 calls**, the (m, n) + (n,) bias-add
+  expansion; then `Tensor.__init__` 0.442s own over 47,889
+  forward constructions (76% of the epoch's total) and
+  `__add__` 0.320s own over 13,215 calls. `GELU.forward`
+  0.585s cumulative over 804 calls (its tanh is a Python
+  loop); `narrow` 0.388s cumulative over 6,432 calls;
+  `layer_norm` 0.296s cumulative over 1,608 calls.
+  TransformerBlock.forward is 2.483s cumulative over 804
+  calls; MultiHeadAttention.forward 1.111s; Linear.forward
+  0.863s over 4,422 calls.
+- **Re-profile, tiny-LM epoch** (`profile_backward.py`):
+  forward 2.16s (54.5%), `loss.backward()` **1.10s (27.7%)**,
+  clip+step 0.70s, full epoch **3.96s** (Day 21: 3.66s).
+  `profile_train_step.py`: forward 2.12s (54.7%),
+  backward+clip+step 1.76s (45.3%), full epoch **3.88s**
+  (Day 21: 3.64s). cProfile on backward only: the top sink is
+  now the scalar-mul `_bw` (**0.191s own, 4,020 calls** — the
+  `[float(gv) * s for gv in ...]` list comp); `Tensor.__init__`
+  inside backward is **14,574** calls (was 21,006 — exactly
+  the 6,432 narrow grads slice 1 removed); `narrow._bw2`
+  is 0.172s cumulative over 6,432 calls (the scatter loops
+  remain); `softmax._bw` 0.170s and `layer_norm._bw` 0.159s
+  over 1,608 calls each.
+- **Tape vs Tensor, 1-block TinyGPT**
+  (`bench_tape_transformer.py`, 3 runs): Tensor 8.30 /
+  6.40 / 6.35 ms/step, tape 4.68 / 5.55 / 5.90 ms/step —
+  ratios **0.56x, 0.87x, 0.93x** (Day 21: 0.86x, one run).
+  First loss 10.3822 and final loss 0.1136 identical on both
+  engines, gap 0.0000, 28 records/step. **MLP benches**
+  (`bench_tape_vs_tensor.py`, one run each): shallow **0.92x**
+  (tape 0.41 vs Tensor 0.44 ms/step; Day 21: 0.87x), deep
+  **0.80x** (tape 0.94 vs Tensor 1.18 ms/step; Day 21: 0.71x).
+  Both 0.3624 -> 0.0000 / 1.4102 -> 0.0001, gap 0.0000.
+
+### Test results (2026-12-07, Python 3.12.3, local VM)
+- `python3 tests/test_day22.py` — **6/6 PASS**:
+  `test_narrow_backward_uses_from_raw`,
+  `test_narrow_grads_parity_and_gradcheck`,
+  `test_narrow_fanout_no_aliasing`, `test_c_gelu_grads_matches`,
+  `test_gelu_backward_uses_c_kernel`,
+  `test_c_gelu_grads_gradcheck`
+- Full suite: **172/172 PASS** (Day 1: 7, Day 2: 7, Day 4: 7,
+  Day 5: 4, Day 6: 7, Day 7: 7, Day 8: 11, Day 9: 8, Day 10: 8,
+  Day 11: 4, Day 12: 9, Day 13: 3, Day 14: 6, Day 15: 12,
+  Day 16: 13, Day 17: 11, Day 18: 7, Day 19: 8, Day 20: 7,
+  Day 21: 12, Day 22: 6, DarkCore: 8)
+- `python3 examples/train_mlp.py` — **loss 0.3624 -> 0.0000** (unchanged)
+- `python3 examples/tiny_gpt.py` — **loss 11.2851 -> 0.0001** (unchanged)
+- `python3 examples/generate_text.py` — **greedy reproduces the
+  sentence** (unchanged)
+- `python3 examples/train_tiny_lm.py` — **train 10.1171 ->
+  3.4891 in 8 epochs, val perplexity 1.23** (same as Day 20)
+- `python3 examples/bench_backward.py` — **GELU fwd+bwd
+  1.13–1.58x; fused layer 9.6–16.1x; plain matmul fwd+bwd
+  26.8–87.6x; mul 1.75–1.79x; accum 170–787x; row-reduce
+  1.23–1.53x full-op** (see above)
+- `python3 examples/bench_tape_transformer.py` — **tape
+  0.56x / 0.87x / 0.93x on the 1-block TinyGPT, gap 0.0000**
+  (see above)
+- `python3 examples/bench_tape_vs_tensor.py` — **shallow 0.92x,
+  deep 0.80x** (see above)
+- `python3 examples/profile_tape_block.py` — **4.08 ms/step;
+  backward 28.0%; GELU backward 0.038 ms; biggest branch now
+  tanh 0.106 ms** (see above)
+- `python3 examples/profile_forward.py` — **epoch 3.63s,
+  forward 56.0%; top sink `_broadcast_add` 0.554s** (see above)
+- `python3 examples/profile_backward.py` — **epoch 3.96s,
+  backward 27.7%** (was 3.66s / 28.6%)
+- `python3 examples/profile_train_step.py` — **epoch 3.88s**
+  (was 3.64s)
+- `python3 examples/audit_tensor_churn.py` — **62,616
+  constructions** (was 69,048), detach 51 (unchanged)
+
+### Honest notes
+- The first transformer-bench run gave **0.56x** — a
+  Tensor-side outlier (8.30 ms/step vs 6.35–6.40 on the two
+  repeats), not a GELU win: the repeats give 0.87x / 0.93x,
+  in line with Day 21's 0.86x. The C GELU grads did not move
+  the transformer ratio outside noise, consistent with the
+  tape-block profile (step 3.94 -> 4.08 ms/step, backward flat
+  at 1.13 -> 1.14 ms/step). One ~0.13 ms saving is inside the
+  step timer's run-to-run variation. The range is reported,
+  not the cherry-picked 0.56x.
+- The epoch is slower in absolute terms than Day 21 (3.96s
+  vs 3.66s) while the VM is slower today across every bench
+  (tape step 3.94 -> 4.08, Tensor transformer 4.49 ->
+  6.35–6.40 ms/step). Do not quote 3.96s as a regression — the
+  split is the controlled comparison (forward 53.7% -> 54.5%,
+  backward 28.6% -> 27.7%), and it is flat.
+- The GELU bench's 1.13–1.58x is the forward+backward op
+  ratio, not the backward ratio: the forward's Python tanh
+  loop dominates the op. The backward-only win is the isolated
+  0.166 -> 0.038 ms. A C GELU forward (or C tanh) is the
+  Day 23 lead for the forward side.
+- The two GELU backward numbers (0.038 ms per-op table vs
+  0.061 ms GELU section) are different harnesses: the per-op
+  table's backward includes the `(y*y).sum()` loss backward,
+  the GELU section times the op alone. Both are down ~4x from
+  Day 21's 0.166 ms; neither is quoted as the backward alone.
+
+### Bugs fixed during Day 22
+1. Test-file slip (caught before running): the
+   `if __name__ == "__main__"` block in `test_day22.py` sat
+   before the slice-2 test defs, so the names were not defined
+   when it ran — moved to the end of the file.
+2. Test bug: my first narrow parity test multiplied a (2, 2)
+   narrow by a (3, 1) narrow — not a valid broadcast (the row
+   broadcast needs a 1-d operand) — rewrote with two valid
+   narrows and hand-computed grads.
+3. Bench-design fix (caught before running): the first GELU
+   bench draft used `(a.gelu() * a.gelu()).sum()`, whose mul
+   backward also switches with `C_AVAILABLE` — the loss is now
+   `a.gelu().sum()`, whose sum backward has no C kernel, so
+   only the GELU backward differs between the two sides.
+
+### Push notes
+- Push (1/5) was interrupted by a service restart mid-call;
+  the head stayed at Day 21's `d448cafc`, so the push had not
+  landed and was safely retried — it then succeeded as
+  `0ba6b283` (same pattern as Days 6/12/14/15/16/18/21).
+- Push (3/5) took ~20 min to return (the call itself was slow);
+  the commit landed on the first attempt — no retry, no duplicate.
+
+### Day 23 — next tasks (Month 6 — optimise, profile-guided)
+1. Forward's top sink is `_broadcast_add` (0.554s own, 16,029
+   calls — the (m, n) + (n,) bias-add expansion): try a C
+   broadcast-add kernel (or a fused add-bias) + re-profile the
+   forward phase.
+2. `GELU.forward` is 0.585s cumulative (its tanh is a Python
+   loop): try a C tanh or a fused GELU forward (same shape as
+   the tape's fused GELU) + re-profile.
+3. `__getitem__._bw2` is the same shape as narrow (804 calls,
+   scatter into a zeroed list via `Tensor.__init__`): same
+   `_from_raw` treatment + re-audit.
+4. Backward's top sink is now the scalar-mul `_bw` (0.191s own,
+   4,020 calls — the `[float(gv) * s for gv in ...]` list comp):
+   try a C scalar-mul grad kernel + re-profile the backward phase.
+5. Re-profile the tiny-LM epoch after 1–2 and report whether
+   forward's share of the epoch moved.
+6. Write Day 23 entry in this file. Keep each slice to its own small commit.
