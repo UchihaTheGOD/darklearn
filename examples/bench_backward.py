@@ -175,6 +175,24 @@ def _time_reduce_rows(m, n, reps):
     return (time.perf_counter() - t0) / reps * 1000.0
 
 
+def _time_broadcast_add(m, n, reps):
+    """Forward only of ``x + b`` (m, n) + (n,), ms per call.
+
+    The Day 23 C kernel (``broadcast_op``: out[i] = a[i] + b[i % cols]
+    in one call) vs the Python path (the row-expansion list in
+    ``_broadcast_add`` plus the zip list comp). Forward only, so
+    only the add differs between the two sides — the caller toggles
+    ``tensor._C_AVAILABLE`` to A/B it in one process. The shapes
+    are the bias-add shapes from Day 22's forward profile.
+    """
+    x = Tensor.randn((m, n), seed=0)
+    b = Tensor.randn((n,), seed=1)
+    t0 = time.perf_counter()
+    for _ in range(reps):
+        _ = x + b
+    return (time.perf_counter() - t0) / reps * 1000.0
+
+
 def _time_gelu(m, n, reps):
     """Forward + backward of one fused tape GELU, ms per call.
 
@@ -425,6 +443,23 @@ def main():
         tensor_mod._C_AVAILABLE = False  # force the Python loop
         try:
             ms_py = _time_reduce_rows(m, n, reps)
+        finally:
+            tensor_mod._C_AVAILABLE = True
+        print(f"  ({m},{n}): {ms_c:>9.3f} {ms_py:>9.3f} "
+              f"{ms_py / ms_c:>7.2f}x")
+    print("\nbroadcast add forward only (x + b) (ms/call, C vs Python):")
+    print(f"  {'shape':>18} {'C':>9} {'Python':>9} {'speedup':>8}")
+    for (m, n), reps in [((8, 16), 200), ((8, 64), 200),
+                         ((8, 384), 100)]:
+        if not dc.C_AVAILABLE:
+            print("  C core not built — Python numbers only")
+            ms_py = _time_broadcast_add(m, n, reps)
+            print(f"  ({m},{n}): {ms_py:>9.3f} (Python only)")
+            continue
+        ms_c = _time_broadcast_add(m, n, reps)
+        tensor_mod._C_AVAILABLE = False  # force the Python lists
+        try:
+            ms_py = _time_broadcast_add(m, n, reps)
         finally:
             tensor_mod._C_AVAILABLE = True
         print(f"  ({m},{n}): {ms_c:>9.3f} {ms_py:>9.3f} "

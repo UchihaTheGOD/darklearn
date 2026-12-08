@@ -33,6 +33,7 @@ try:
     from .darkcore import matmul_t_grads_c as _matmul_t_grads_c
     from .darkcore import mul_grads_c as _mul_grads_c
     from .darkcore import reduce_rows_c as _reduce_rows_c
+    from .darkcore import broadcast_op_c as _broadcast_op_c
     from .darkcore import accum_into_c as _accum_into_c
 except Exception:  # pragma: no cover - C core missing / old build
     _C_AVAILABLE = False
@@ -42,6 +43,7 @@ except Exception:  # pragma: no cover - C core missing / old build
     _matmul_t_grads_c = None
     _mul_grads_c = None
     _reduce_rows_c = None
+    _broadcast_op_c = None
     _accum_into_c = None
 
 Number = Union[int, float]
@@ -397,8 +399,30 @@ class Tensor:
             out._backward = _bw
             return out
         other = self._as_tensor(other)
-        a_flat, b_flat, shape = self._broadcast_add(other)
-        out_flat = [a + b for a, b in zip(a_flat, b_flat)]
+        if _C_AVAILABLE and self.shape == other.shape:
+            # Day 23: same-shape add in one C call (rows=1) — no
+            # list copies from _broadcast_add, no zip list comp.
+            out_flat = _broadcast_op_c(self._data, other._data, 1,
+                                       self.numel, 0)
+            shape = self.shape
+        elif (_C_AVAILABLE and len(self.shape) == 2
+                and len(other.shape) == 1
+                and self.shape[1] == other.shape[0]):
+            # Day 23: the (m, n) + (n,) bias-add case — one C call
+            # replaces the row-expansion list in _broadcast_add plus
+            # the zip list comp (Day 22's profile: _broadcast_add
+            # 0.554s own over 16,029 calls/epoch, the forward
+            # phase's top sink). Backward never needs the expanded
+            # lists (it reduces the grad only), so skipping
+            # _broadcast_add is safe here. The (n,) + (m, n)
+            # orientation and the 0-d case keep the Python path.
+            rows, cols = self.shape
+            out_flat = _broadcast_op_c(self._data, other._data, rows,
+                                       cols, 0)
+            shape = self.shape
+        else:
+            a_flat, b_flat, shape = self._broadcast_add(other)
+            out_flat = [a + b for a, b in zip(a_flat, b_flat)]
         out = self._new(out_flat, shape, (self, other), "add", lambda: None)
 
         def _bw():
@@ -429,8 +453,24 @@ class Tensor:
             out._backward = _bw
             return out
         other = self._as_tensor(other)
-        a_flat, b_flat, shape = self._broadcast_add(other)
-        out_flat = [a - b for a, b in zip(a_flat, b_flat)]
+        if _C_AVAILABLE and self.shape == other.shape:
+            # Day 23: same-shape sub in one C call (rows=1), same
+            # reasoning as __add__.
+            out_flat = _broadcast_op_c(self._data, other._data, 1,
+                                       self.numel, 1)
+            shape = self.shape
+        elif (_C_AVAILABLE and len(self.shape) == 2
+                and len(other.shape) == 1
+                and self.shape[1] == other.shape[0]):
+            # Day 23: the (m, n) - (n,) case — one C call, same
+            # reasoning as __add__.
+            rows, cols = self.shape
+            out_flat = _broadcast_op_c(self._data, other._data, rows,
+                                       cols, 1)
+            shape = self.shape
+        else:
+            a_flat, b_flat, shape = self._broadcast_add(other)
+            out_flat = [a - b for a, b in zip(a_flat, b_flat)]
         out = self._new(out_flat, shape, (self, other), "sub", lambda: None)
 
         def _bw():
@@ -483,7 +523,19 @@ class Tensor:
             return out
         other = self._as_tensor(other)
         a_flat, b_flat, shape = self._broadcast_add(other)
-        out_flat = [a * b for a, b in zip(a_flat, b_flat)]
+        if _C_AVAILABLE and self.shape == other.shape:
+            # Day 23: same-shape mul forward in one C call (rows=1)
+            # — replaces only the zip list comp. The expansion
+            # lists stay: the Python-fallback backward reads them,
+            # and a bench may toggle _C_AVAILABLE off between
+            # forward and backward, so the C forward must not drop
+            # what the fallback needs. The broadcast mul case keeps
+            # the Python forward for the same reason (its backward
+            # reads the expanded lists).
+            out_flat = _broadcast_op_c(self._data, other._data, 1,
+                                       self.numel, 2)
+        else:
+            out_flat = [a * b for a, b in zip(a_flat, b_flat)]
         out = self._new(out_flat, shape, (self, other), "mul", lambda: None)
 
         def _bw():

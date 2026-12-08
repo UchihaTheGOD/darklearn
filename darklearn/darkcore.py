@@ -434,6 +434,36 @@ def reduce_rows_c(g, rows: int, cols: int):
     return out
 
 
+def broadcast_op_c(a, b, rows: int, cols: int, op: int):
+    """One broadcast elementwise op via the C core.
+
+    ``a`` is flat row-major (``rows * cols`` elements), ``b`` is one
+    row (``cols`` elements) broadcast down the rows:
+    ``out[i] = a[i] OP b[i % cols]``. ``op`` is 0 (add), 1 (sub) or
+    2 (mul); anything else raises ``ValueError``. ``rows=1``,
+    ``cols=n`` is the same-shape case; ``rows=m``, ``cols=n`` is
+    the (m, n) + (n,) bias-add case. One Python->C crossing,
+    each element computed in double and stored as float32 —
+    matches ``Tensor.__add__`` / ``__sub__`` / ``__mul__``'s Python
+    list comps to float32 rounding. Raises if C is unavailable.
+    Division is not an op here (Python float division by zero
+    raises, C would return inf) — ``div`` keeps its Python path.
+    The caller only uses this kernel when ``self`` is the matrix
+    (same-shape, or (m, n) + (n,)); the (n,) + (m, n) orientation
+    and the 0-d case keep the Python path.
+    """
+    if not C_AVAILABLE:
+        raise RuntimeError("C core not built — run scripts/build_c.py, "
+                           "or use the pure-Python broadcast op instead")
+    if op not in (0, 1, 2):
+        raise ValueError(f"broadcast op must be 0 (add), 1 (sub) or "
+                         f"2 (mul), got {op}")
+    raw = _C.broadcast_op(a, b, rows, cols, op)
+    out = array("f")
+    out.frombytes(raw)
+    return out
+
+
 def accum_into_c(dst, src):
     """In-place ``dst[i] += src[i]`` via the C core.
 
@@ -1501,6 +1531,7 @@ __all__ = [
     "matmul_tiled", "matmul_tiled_into", "matmul_rows", "matmul_rows_into",
     "matmul_c", "matmul", "matmul_t_c", "matmul_fwd_c", "matmul_grads_c",
     "matmul_t_grads_c", "mul_grads_c", "gelu_grads_c", "reduce_rows_c",
+    "broadcast_op_c",
     "accum_into_c",
     "fused_linear_relu_raw", "fused_linear_relu_c", "fused_linear_relu",
     "fused_sgd_step", "fused_sgd_step_py", "fused_sgd_step_c",

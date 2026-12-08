@@ -12,7 +12,8 @@
  * sums a broadcast grad reduction needs (``reduce_rows``), plus the
  * one grad a fused GELU backward needs (``gelu_grads``: the analytic
  * derivative from the upstream grad, the live input and the saved
- * tanh(u) values).
+ * tanh(u) values), plus the broadcast elementwise forward
+ * (``broadcast_op``: out[i] = a[i] OP b[i % cols] — the bias-add).
  * No external libraries, only the C stdlib and the CPython C API.
  *
  * Inputs/outputs cross the boundary as raw float32 bytes: the Python
@@ -632,6 +633,83 @@ darkcore_reduce_rows(PyObject *self, PyObject *args)
     return out;
 }
 
+/* --- broadcast elementwise op ----------------------------------------- */
+/* broadcast_op(a, b, rows, cols, op) -> bytes
+ * out[i] = a[i] OP b[i % cols] for i in [0, rows*cols): ``a`` is flat
+ * row-major (rows*cols elements), ``b`` is one row (cols elements)
+ * broadcast down the rows. op: 0=add, 1=sub, 2=mul. rows=1, cols=n
+ * is the same-shape case (``b`` holds n elements); rows=m, cols=n
+ * is the (m, n) + (n,) bias-add case. The one kernel
+ * ``Tensor.__add__`` / ``__sub__`` / ``__mul__`` use for their
+ * forward — Day 22's profile made ``_broadcast_add`` the forward
+ * phase's top sink (0.554s own over 16,029 calls per tiny-LM
+ * epoch): the row-expansion list comp plus the zip list comp.
+ * Division is deliberately not an op: Python float division by
+ * zero raises ZeroDivisionError, C would return inf, so ``div``
+ * keeps its Python path. Each element is computed in double and
+ * stored as float32 — the same rounding as the Python list comps,
+ * so results match them to float32 rounding. Zero-size inputs
+ * return empty bytes.
+ */
+static PyObject *
+darkcore_broadcast_op(PyObject *self, PyObject *args)
+{
+    PyObject *a_obj, *b_obj;
+    Py_ssize_t rows, cols;
+    long op;
+    if (!PyArg_ParseTuple(args, "OOnnl", &a_obj, &b_obj, &rows, &cols,
+                          &op))
+        return NULL;
+    if (rows < 0 || cols < 0) {
+        PyErr_SetString(PyExc_ValueError, "rows and cols must be >= 0");
+        return NULL;
+    }
+    if (op < 0 || op > 2) {
+        PyErr_SetString(PyExc_ValueError, "op must be 0 (add), 1 (sub) "
+                        "or 2 (mul)");
+        return NULL;
+    }
+
+    Py_buffer a_buf, b_buf;
+    if (get_float_buffer(a_obj, &a_buf, "a") < 0) return NULL;
+    if (get_float_buffer(b_obj, &b_buf, "b") < 0) {
+        PyBuffer_Release(&a_buf);
+        return NULL;
+    }
+    if (check_len(&a_buf, rows * cols, "a") < 0 ||
+        check_len(&b_buf, cols, "b") < 0) {
+        PyBuffer_Release(&a_buf);
+        PyBuffer_Release(&b_buf);
+        return NULL;
+    }
+
+    PyObject *out = PyBytes_FromStringAndSize(
+        NULL, rows * cols * (Py_ssize_t)sizeof(float));
+    if (out == NULL) {
+        PyBuffer_Release(&a_buf);
+        PyBuffer_Release(&b_buf);
+        return NULL;
+    }
+    float *a = (float *)a_buf.buf;
+    float *b = (float *)b_buf.buf;
+    float *o = (float *)PyBytes_AS_STRING(out);
+
+    for (Py_ssize_t i = 0; i < rows * cols; i++) {
+        double bv = (double)b[i % cols];
+        double av = (double)a[i];
+        if (op == 0)
+            o[i] = (float)(av + bv);
+        else if (op == 1)
+            o[i] = (float)(av - bv);
+        else
+            o[i] = (float)(av * bv);
+    }
+
+    PyBuffer_Release(&a_buf);
+    PyBuffer_Release(&b_buf);
+    return out;
+}
+
 /* --- in-place accumulation -------------------------------------------- */
 /* accum(dst, src) -> None
  * In-place ``dst[i] += src[i]`` over len(dst) float32 elements.
@@ -886,6 +964,10 @@ static PyMethodDef DarkcoreMethods[] = {
     {"reduce_rows", darkcore_reduce_rows, METH_VARARGS,
      "reduce_rows(g, rows, cols) -> bytes: column sums of a "
      "(rows, cols) grad, the (m, n) -> (n,) broadcast reduction."},
+    {"broadcast_op", darkcore_broadcast_op, METH_VARARGS,
+     "broadcast_op(a, b, rows, cols, op) -> bytes: "
+     "out[i] = a[i] OP b[i % cols], op 0=add, 1=sub, 2=mul — the "
+     "(m, n) + (n,) bias-add forward (rows=1 is same-shape)."},
     {"accum", darkcore_accum, METH_VARARGS,
      "accum(dst, src) -> None: in-place dst[i] += src[i] over "
      "float32 buffers of the same length."},
