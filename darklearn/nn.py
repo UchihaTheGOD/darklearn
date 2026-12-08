@@ -145,12 +145,14 @@ class GELU(Module):
     """Gaussian Error Linear Unit (exact tanh approximation).
 
     gelu(x) = 0.5 * x * (1 + tanh(sqrt(2/pi) * (x + 0.044715 * x^3))).
-    Built from Tensor ops, so autograd flows through it.
+
+    Day 23: one fused ``Tensor.gelu`` node instead of the seven
+    composed Tensor ops (Day 22's profile: GELU.forward 0.585s
+    cumulative per tiny-LM epoch). Same values, same grads.
     """
 
     def forward(self, x: Tensor) -> Tensor:
-        c = math.sqrt(2.0 / math.pi)
-        return 0.5 * x * (1.0 + (c * (x + 0.044715 * (x ** 3))).tanh())
+        return x.gelu()
 
 
 class Dropout(Module):

@@ -42,7 +42,7 @@ def main() -> int:
     suffix = sysconfig.get_config_var("EXT_SUFFIX") or ".so"
     out = root / "darklearn" / ("_darkcore" + suffix)
     cmd = [cc, "-O3", "-fPIC", "-shared", f"-I{include}",
-           str(src), "-o", str(out)]
+           str(src), "-o", str(out), "-lm"]
     print(" ".join(cmd))
     res = subprocess.run(cmd, capture_output=True, text=True)
     if res.returncode != 0:

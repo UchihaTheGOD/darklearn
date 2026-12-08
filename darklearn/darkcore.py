@@ -413,6 +413,30 @@ def gelu_grads_c(g, x, t, n: int):
     return out
 
 
+def gelu_fwd_c(x, n: int):
+    """The exact-tanh GELU forward via the C core.
+
+    ``x`` is the flat row-major input, ``n`` elements. Returns
+    ``(out, t)`` as ``array('f')``: ``t = tanh(c*(x + a*x^3))`` and
+    ``out = 0.5*x*(1+t)`` with ``c = sqrt(2/pi)`` and ``a =
+    0.044715`` — the same constants (``_GELU_C`` / ``_GELU_A``) as
+    ``nn.GELU`` and the Python loop in ``Tensor.gelu``. One
+    Python->C crossing, computed in double and stored as float32 —
+    matches that Python loop to float32 rounding. Both arrays are
+    returned because backward needs the saved ``t`` (see
+    ``gelu_grads_c``). Raises if C is unavailable.
+    """
+    if not C_AVAILABLE:
+        raise RuntimeError("C core not built — run scripts/build_c.py, "
+                           "or use the pure-Python GELU forward instead")
+    raw_out, raw_t = _C.gelu_fwd(x, n, _GELU_C, _GELU_A)
+    out = array("f")
+    out.frombytes(raw_out)
+    t = array("f")
+    t.frombytes(raw_t)
+    return out, t
+
+
 def reduce_rows_c(g, rows: int, cols: int):
     """Column sums of a (rows, cols) grad via the C core.
 
@@ -1530,7 +1554,8 @@ __all__ = [
     "BufferPool", "Tape", "CoreTensor",
     "matmul_tiled", "matmul_tiled_into", "matmul_rows", "matmul_rows_into",
     "matmul_c", "matmul", "matmul_t_c", "matmul_fwd_c", "matmul_grads_c",
-    "matmul_t_grads_c", "mul_grads_c", "gelu_grads_c", "reduce_rows_c",
+    "matmul_t_grads_c", "mul_grads_c", "gelu_grads_c", "gelu_fwd_c",
+    "reduce_rows_c",
     "broadcast_op_c",
     "accum_into_c",
     "fused_linear_relu_raw", "fused_linear_relu_c", "fused_linear_relu",

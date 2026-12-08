@@ -193,6 +193,23 @@ def _time_broadcast_add(m, n, reps):
     return (time.perf_counter() - t0) / reps * 1000.0
 
 
+def _time_tensor_gelu(m, n, reps):
+    """Forward + backward of one fused ``Tensor.gelu``, ms per call.
+
+    The Day 23 C path (``gelu_fwd`` forward + ``gelu_grads``
+    backward, one call each) vs the Python loops. The loss is
+    ``gelu(a).sum()`` on purpose: the sum backward has no C kernel,
+    so only the GELU differs between the two sides. The caller
+    toggles ``tensor._C_AVAILABLE`` to A/B it in one process.
+    """
+    a = Tensor.randn((m, n), seed=0, requires_grad=True)
+    t0 = time.perf_counter()
+    for _ in range(reps):
+        a.zero_grad()
+        a.gelu().sum().backward()
+    return (time.perf_counter() - t0) / reps * 1000.0
+
+
 def _time_gelu(m, n, reps):
     """Forward + backward of one fused tape GELU, ms per call.
 
@@ -460,6 +477,23 @@ def main():
         tensor_mod._C_AVAILABLE = False  # force the Python lists
         try:
             ms_py = _time_broadcast_add(m, n, reps)
+        finally:
+            tensor_mod._C_AVAILABLE = True
+        print(f"  ({m},{n}): {ms_c:>9.3f} {ms_py:>9.3f} "
+              f"{ms_py / ms_c:>7.2f}x")
+    print("\nfused Tensor GELU forward+backward (ms/call, C vs Python):")
+    print(f"  {'shape':>18} {'C':>9} {'Python':>9} {'speedup':>8}")
+    for (m, n), reps in [((8, 16), 200), ((8, 64), 100),
+                         ((64, 64), 50)]:
+        if not dc.C_AVAILABLE:
+            print("  C core not built — Python numbers only")
+            ms_py = _time_tensor_gelu(m, n, reps)
+            print(f"  ({m},{n}): {ms_py:>9.3f} (Python only)")
+            continue
+        ms_c = _time_tensor_gelu(m, n, reps)
+        tensor_mod._C_AVAILABLE = False  # force the Python loops
+        try:
+            ms_py = _time_tensor_gelu(m, n, reps)
         finally:
             tensor_mod._C_AVAILABLE = True
         print(f"  ({m},{n}): {ms_c:>9.3f} {ms_py:>9.3f} "

@@ -194,9 +194,110 @@ def test_broadcast_add_python_path_parity():
     print("test_broadcast_add_python_path_parity OK")
 
 
+# -- fused Tensor.gelu() (slice 2) -----------------------------------------
+
+def _composed_gelu(x):
+    """The old seven-op GELU composition (nn.GELU before Day 23)."""
+    c = math.sqrt(2.0 / math.pi)
+    return 0.5 * x * (1.0 + (c * (x + 0.044715 * (x ** 3))).tanh())
+
+
+def test_tensor_gelu_forward_matches_composed():
+    # Fused op vs the old composition — hand values and random
+    # values, C path and Python path (toggle _C_AVAILABLE).
+    vals = [0.5, -1.0, 1.5, 0.0, -2.5, 2.5, 3.0, -3.0]
+    x = Tensor(vals)
+    _close(_flat(x.gelu()), _flat(_composed_gelu(x)), tol=1e-6)
+    rng = random.Random(23)
+    for n in (8, 64, 512):
+        v = [rng.uniform(-3, 3) for _ in range(n)]
+        a = Tensor(v)
+        b = Tensor(v)
+        _close(_flat(a.gelu()), _flat(_composed_gelu(b)), tol=1e-6)
+    # Python path (C off) matches too.
+    tensor_mod._C_AVAILABLE = False
+    try:
+        a = Tensor(vals)
+        _close(_flat(a.gelu()), _flat(_composed_gelu(Tensor(vals))),
+               tol=1e-6)
+    finally:
+        tensor_mod._C_AVAILABLE = True
+    print("test_tensor_gelu_forward_matches_composed OK")
+
+
+def test_tensor_gelu_grads():
+    # Grads match the composed GELU's grads, and a gradcheck passes
+    # on the fused op (C path and Python path).
+    vals = [0.5, -1.0, 1.5, 0.0, -2.5, 2.5]
+    a = Tensor(vals, requires_grad=True)
+    b = Tensor(vals, requires_grad=True)
+    a.gelu().sum().backward()
+    _composed_gelu(b).sum().backward()
+    _close(_flat(a.grad), _flat(b.grad), tol=1e-6)
+    assert gradcheck(lambda v: v.gelu().sum(),
+                     Tensor(vals, requires_grad=True))
+    tensor_mod._C_AVAILABLE = False
+    try:
+        assert gradcheck(lambda v: v.gelu().sum(),
+                         Tensor(vals, requires_grad=True))
+    finally:
+        tensor_mod._C_AVAILABLE = True
+    print("test_tensor_gelu_grads OK")
+
+
+def test_tensor_gelu_uses_c_kernel():
+    # Forward takes the C gelu_fwd call and backward the C
+    # gelu_grads call when the core is built (spies count them).
+    if not dc.C_AVAILABLE:
+        print("SKIP test_tensor_gelu_uses_c_kernel (C core not built)")
+        return
+    fwd_calls, bwd_calls = [], []
+    real_fwd = tensor_mod._gelu_fwd_c
+    real_bwd = tensor_mod._gelu_grads_c
+
+    def spy_fwd(x, n):
+        fwd_calls.append(n)
+        return real_fwd(x, n)
+
+    def spy_bwd(g, x, t, n):
+        bwd_calls.append(n)
+        return real_bwd(g, x, t, n)
+
+    tensor_mod._gelu_fwd_c = spy_fwd
+    tensor_mod._gelu_grads_c = spy_bwd
+    try:
+        x = Tensor([0.5, -1.0, 1.5, 0.0], requires_grad=True)
+        x.gelu().sum().backward()
+    finally:
+        tensor_mod._gelu_fwd_c = real_fwd
+        tensor_mod._gelu_grads_c = real_bwd
+    assert fwd_calls == [4], f"gelu forward did not call gelu_fwd: {fwd_calls}"
+    assert bwd_calls == [4], f"gelu backward did not call gelu_grads: {bwd_calls}"
+    print("test_tensor_gelu_uses_c_kernel OK")
+
+
+def test_nn_gelu_uses_tensor_gelu():
+    # nn.GELU is the fused op now: same values as the old
+    # composition, and it still trains (the Day 2 module test
+    # covers the training shape; here the values are pinned).
+    from darklearn.nn import GELU
+    vals = [0.5, -1.0, 1.5, 0.0]
+    _close(_flat(GELU()(Tensor(vals))),
+           _flat(_composed_gelu(Tensor(vals))), tol=1e-6)
+    x = Tensor(vals, requires_grad=True)
+    GELU()(x).sum().backward()
+    _close(_flat(x.grad),
+           [0.86737, -0.082964, 1.127711, 0.5], tol=1e-5)
+    print("test_nn_gelu_uses_tensor_gelu OK")
+
+
 if __name__ == "__main__":
     test_c_broadcast_op_matches()
     test_broadcast_add_forward_and_grads()
     test_broadcast_add_uses_c_kernel()
     test_broadcast_add_python_path_parity()
+    test_tensor_gelu_forward_matches_composed()
+    test_tensor_gelu_grads()
+    test_tensor_gelu_uses_c_kernel()
+    test_nn_gelu_uses_tensor_gelu()
     print("day23 tests OK")

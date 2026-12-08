@@ -34,6 +34,8 @@ try:
     from .darkcore import mul_grads_c as _mul_grads_c
     from .darkcore import reduce_rows_c as _reduce_rows_c
     from .darkcore import broadcast_op_c as _broadcast_op_c
+    from .darkcore import gelu_grads_c as _gelu_grads_c
+    from .darkcore import gelu_fwd_c as _gelu_fwd_c
     from .darkcore import accum_into_c as _accum_into_c
 except Exception:  # pragma: no cover - C core missing / old build
     _C_AVAILABLE = False
@@ -44,7 +46,16 @@ except Exception:  # pragma: no cover - C core missing / old build
     _mul_grads_c = None
     _reduce_rows_c = None
     _broadcast_op_c = None
+    _gelu_grads_c = None
+    _gelu_fwd_c = None
     _accum_into_c = None
+
+# Exact-tanh GELU constants (Day 23): the same values as
+# ``darkcore._GELU_C`` / ``_GELU_A`` and ``nn.GELU``. Defined here
+# (not imported) so the pure-Python ``Tensor.gelu`` forward works
+# with no C core built.
+_GELU_A = 0.044715
+_GELU_C = math.sqrt(2.0 / math.pi)
 
 Number = Union[int, float]
 
@@ -836,6 +847,58 @@ class Tensor:
                 g = [float(gv) if xv > 0.0 else 0.0
                      for gv, xv in zip(out.grad._data, self._data)]
                 self._accum(Tensor(g, shape=self.shape))
+        out._backward = _bw
+        return out
+
+    def gelu(self) -> "Tensor":
+        """Fused exact-tanh GELU in one graph node.
+
+        ``gelu(x) = 0.5 * x * (1 + tanh(c * (x + a * x^3)))`` with
+        ``c = sqrt(2/pi)``, ``a = 0.044715`` — the same formula
+        ``nn.GELU`` used to compose from seven Tensor ops. One node
+        instead of seven: one forward list comp (or one C call),
+        one backward. Forward saves the tanh values ``t`` (always an
+        ``array('f')``, in both paths, so a bench toggling
+        ``_C_AVAILABLE`` between forward and backward still works);
+        backward is the analytic derivative from the saved ``t`` and
+        the live input — the C ``gelu_grads`` kernel when built, the
+        Python loop otherwise (the same formula as the tape's
+        OP_GELU branch). The grad array is fresh, so ``_accum`` may
+        take ownership of it (Day 14 rule, Day 21 ``_from_raw``).
+        """
+        if _C_AVAILABLE:
+            out_flat, t = _gelu_fwd_c(self._data, self.numel)
+        else:
+            t = array("f", bytes(4 * self.numel))
+            out_flat = array("f", bytes(4 * self.numel))
+            for i, xv in enumerate(self._data):
+                x = float(xv)
+                tv = math.tanh(_GELU_C * (x + _GELU_A * x * x * x))
+                t[i] = tv
+                out_flat[i] = 0.5 * x * (1.0 + tv)
+        out = self._new(out_flat, self.shape, (self,), "gelu",
+                        lambda: None)
+
+        def _bw():
+            if out.grad is not None and self.requires_grad:
+                if _C_AVAILABLE:
+                    grad = Tensor._from_raw(
+                        _gelu_grads_c(out.grad._data, self._data, t,
+                                      self.numel),
+                        self.shape)
+                else:
+                    grad = Tensor._from_raw(
+                        array("f", [float(gv) * (0.5 * (1.0 + tv)
+                                                 + 0.5 * float(xv)
+                                                 * (1.0 - tv * tv)
+                                                 * _GELU_C
+                                                 * (1.0 + 3.0 * _GELU_A
+                                                    * float(xv)
+                                                    * float(xv)))
+                                    for gv, xv, tv in
+                                    zip(out.grad._data, self._data, t)]),
+                        self.shape)
+                self._accum(grad)
         out._backward = _bw
         return out
 

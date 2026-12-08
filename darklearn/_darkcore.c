@@ -13,7 +13,9 @@
  * one grad a fused GELU backward needs (``gelu_grads``: the analytic
  * derivative from the upstream grad, the live input and the saved
  * tanh(u) values), plus the broadcast elementwise forward
- * (``broadcast_op``: out[i] = a[i] OP b[i % cols] — the bias-add).
+ * (``broadcast_op``: out[i] = a[i] OP b[i % cols] — the bias-add),
+ * plus the GELU forward (``gelu_fwd``: out and the saved tanh(u)
+ * in one call, for the fused ``Tensor.gelu`` op).
  * No external libraries, only the C stdlib and the CPython C API.
  *
  * Inputs/outputs cross the boundary as raw float32 bytes: the Python
@@ -28,6 +30,7 @@
 
 #define PY_SSIZE_T_CLEAN
 #include <Python.h>
+#include <math.h>
 #include <string.h>
 
 /* --- helpers ---------------------------------------------------------- */
@@ -582,6 +585,70 @@ darkcore_gelu_grads(PyObject *self, PyObject *args)
     return out;
 }
 
+/* --- GELU forward ------------------------------------------------------- */
+/* gelu_fwd(x, n, c, a) -> (out_bytes, t_bytes)
+ * The exact-tanh GELU forward in one call, for ``Tensor.gelu``:
+ *   u = c*(x + a*x^3), t = tanh(u), out = 0.5*x*(1+t)
+ * with c = sqrt(2/pi) and a = 0.044715 passed in from Python (the
+ * same constants as nn.GELU) so this file keeps no copy of them.
+ * Returns both the output and the tanh values — backward needs the
+ * saved ``t`` (see ``gelu_grads``). Day 22's profile made
+ * ``GELU.forward`` 0.585s cumulative per tiny-LM epoch: seven
+ * composed Tensor ops (pow, muls, adds, tanh) per call, each with
+ * its own graph node and list comp. The fused op is one node and
+ * one C call. Computed in double and stored as float32 — the same
+ * rounding as the Python loop in ``Tensor.gelu``. Zero-size inputs
+ * return two empty byte strings. Needs libm (tanh); build_c.py
+ * links -lm.
+ */
+static PyObject *
+darkcore_gelu_fwd(PyObject *self, PyObject *args)
+{
+    PyObject *x_obj;
+    Py_ssize_t n;
+    double c, a;
+    if (!PyArg_ParseTuple(args, "Ondd", &x_obj, &n, &c, &a))
+        return NULL;
+    if (n < 0) {
+        PyErr_SetString(PyExc_ValueError, "n must be >= 0");
+        return NULL;
+    }
+
+    Py_buffer x_buf;
+    if (get_float_buffer(x_obj, &x_buf, "x") < 0) return NULL;
+    if (check_len(&x_buf, n, "x") < 0) {
+        PyBuffer_Release(&x_buf);
+        return NULL;
+    }
+
+    PyObject *out = PyBytes_FromStringAndSize(
+        NULL, n * (Py_ssize_t)sizeof(float));
+    PyObject *t_out = PyBytes_FromStringAndSize(
+        NULL, n * (Py_ssize_t)sizeof(float));
+    if (out == NULL || t_out == NULL) {
+        Py_XDECREF(out);
+        Py_XDECREF(t_out);
+        PyBuffer_Release(&x_buf);
+        return NULL;
+    }
+    float *x = (float *)x_buf.buf;
+    float *o = (float *)PyBytes_AS_STRING(out);
+    float *t = (float *)PyBytes_AS_STRING(t_out);
+
+    for (Py_ssize_t i = 0; i < n; i++) {
+        double xi = (double)x[i];
+        double ti = tanh(c * (xi + a * xi * xi * xi));
+        t[i] = (float)ti;
+        o[i] = (float)(0.5 * xi * (1.0 + ti));
+    }
+
+    PyBuffer_Release(&x_buf);
+    PyObject *res = PyTuple_Pack(2, out, t_out);
+    Py_DECREF(out);
+    Py_DECREF(t_out);
+    return res;
+}
+
 /* --- row reduction ------------------------------------------------------ */
 /* reduce_rows(g, rows, cols) -> bytes
  * Column sums of a (rows, cols) float32 grad: out[c] = sum_r g[r*cols+c].
@@ -961,6 +1028,10 @@ static PyMethodDef DarkcoreMethods[] = {
      "gelu_grads(g, x, t, n, c, a) -> bytes: "
      "the exact-tanh GELU grad from the upstream grad, the live "
      "input and the saved tanh(u) values."},
+    {"gelu_fwd", darkcore_gelu_fwd, METH_VARARGS,
+     "gelu_fwd(x, n, c, a) -> (bytes, bytes): "
+     "the exact-tanh GELU forward (out and the saved tanh(u) values) "
+     "in one call."},
     {"reduce_rows", darkcore_reduce_rows, METH_VARARGS,
      "reduce_rows(g, rows, cols) -> bytes: column sums of a "
      "(rows, cols) grad, the (m, n) -> (n,) broadcast reduction."},
