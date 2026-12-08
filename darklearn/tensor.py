@@ -1193,9 +1193,14 @@ class Tensor:
 
             def _bw1():
                 if out.grad is not None and self.requires_grad:
-                    g = [0.0] * self.numel
+                    # Day 23: same _from_raw treatment as narrow
+                    # (Day 22) — the grad array is built directly,
+                    # the Tensor.__init__ call goes (this was 804
+                    # constructions/epoch). The array is fresh, so
+                    # _accum may take ownership (Day 14 rule).
+                    g = array("f", bytes(4 * self.numel))
                     g[i] = float(out.grad._data[0])
-                    self._accum(Tensor(g, shape=self.shape))
+                    self._accum(Tensor._from_raw(g, self.shape))
             out._backward = _bw1
             return out
         if len(self.shape) == 2:
@@ -1207,10 +1212,13 @@ class Tensor:
 
             def _bw2():
                 if out.grad is not None and self.requires_grad:
-                    g = [0.0] * self.numel
+                    # Day 23: same _from_raw treatment as _bw1
+                    # (the 2-d scatter keeps its index loops; only
+                    # the Tensor.__init__ call is removed).
+                    g = array("f", bytes(4 * self.numel))
                     for c in range(cols):
                         g[start + c] = float(out.grad._data[c])
-                    self._accum(Tensor(g, shape=self.shape))
+                    self._accum(Tensor._from_raw(g, self.shape))
             out._backward = _bw2
             return out
         raise ValueError("getitem only supports 1-d / 2-d on Day 1")

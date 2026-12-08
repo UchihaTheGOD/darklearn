@@ -291,6 +291,40 @@ def test_nn_gelu_uses_tensor_gelu():
     print("test_nn_gelu_uses_tensor_gelu OK")
 
 
+# -- __getitem__._bw via _from_raw (slice 3) -------------------------------
+
+def test_getitem_backward_uses_from_raw():
+    # After a getitem backward, the stored grad is a _from_raw
+    # Tensor (its _backward is the shared no-op) — no
+    # Tensor.__init__ ran in the backward closure. Grads are the
+    # scatter: the upstream grad in the sliced row/element, zeros
+    # elsewhere.
+    a = Tensor([[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]], requires_grad=True)
+    (a[1] * 2.0).sum().backward()
+    assert a.grad._backward is tensor_mod._noop_backward
+    _close(_flat(a.grad), [0.0, 0.0, 0.0, 2.0, 2.0, 2.0])
+    b = Tensor([1.0, 2.0, 3.0, 4.0], requires_grad=True)
+    (b[2] * 3.0).sum().backward()
+    assert b.grad._backward is tensor_mod._noop_backward
+    _close(_flat(b.grad), [0.0, 0.0, 3.0, 0.0])
+    print("test_getitem_backward_uses_from_raw OK")
+
+
+def test_getitem_grads_parity_and_gradcheck():
+    # Hand-computed grads for both getitem shapes, and a gradcheck
+    # on each (the 1-d case returns a 0-d tensor, which gradcheck
+    # accepts as scalar).
+    a = Tensor([[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]], requires_grad=True)
+    (a[0] * Tensor([2.0, -1.0, 0.5])).sum().backward()
+    _close(_flat(a.grad), [2.0, -1.0, 0.5, 0.0, 0.0, 0.0])
+    assert gradcheck(
+        lambda v: v.reshape((2, 3))[1].sum(),
+        Tensor([1.0, 2.0, 3.0, 4.0, 5.0, 6.0], requires_grad=True))
+    assert gradcheck(lambda v: v[2],
+                     Tensor([1.0, 2.0, 3.0, 4.0], requires_grad=True))
+    print("test_getitem_grads_parity_and_gradcheck OK")
+
+
 if __name__ == "__main__":
     test_c_broadcast_op_matches()
     test_broadcast_add_forward_and_grads()
@@ -300,4 +334,6 @@ if __name__ == "__main__":
     test_tensor_gelu_grads()
     test_tensor_gelu_uses_c_kernel()
     test_nn_gelu_uses_tensor_gelu()
+    test_getitem_backward_uses_from_raw()
+    test_getitem_grads_parity_and_gradcheck()
     print("day23 tests OK")
