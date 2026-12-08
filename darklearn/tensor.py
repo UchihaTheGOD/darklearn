@@ -34,6 +34,7 @@ try:
     from .darkcore import mul_grads_c as _mul_grads_c
     from .darkcore import reduce_rows_c as _reduce_rows_c
     from .darkcore import broadcast_op_c as _broadcast_op_c
+    from .darkcore import scalar_grad_c as _scalar_grad_c
     from .darkcore import gelu_grads_c as _gelu_grads_c
     from .darkcore import gelu_fwd_c as _gelu_fwd_c
     from .darkcore import accum_into_c as _accum_into_c
@@ -46,6 +47,7 @@ except Exception:  # pragma: no cover - C core missing / old build
     _mul_grads_c = None
     _reduce_rows_c = None
     _broadcast_op_c = None
+    _scalar_grad_c = None
     _gelu_grads_c = None
     _gelu_fwd_c = None
     _accum_into_c = None
@@ -526,10 +528,17 @@ class Tensor:
 
             def _bw():
                 if out.grad is not None and self.requires_grad:
-                    self._accum(Tensor._from_raw(
-                        array("f", [float(gv) * s
-                                    for gv in out.grad._data]),
-                        self.shape))
+                    if _C_AVAILABLE:
+                        # Day 23: one C call for the scalar-mul grad
+                        # (Day 22's profile: this list comp was the
+                        # backward phase's top sink, 0.191s own over
+                        # 4,020 calls/epoch).
+                        raw = _scalar_grad_c(out.grad._data, s,
+                                             self.numel, 0)
+                    else:
+                        raw = array("f", [float(gv) * s
+                                          for gv in out.grad._data])
+                    self._accum(Tensor._from_raw(raw, self.shape))
             out._backward = _bw
             return out
         other = self._as_tensor(other)
@@ -604,10 +613,18 @@ class Tensor:
 
             def _bw():
                 if out.grad is not None and self.requires_grad:
-                    self._accum(Tensor._from_raw(
-                        array("f", [float(gv) / s
-                                    for gv in out.grad._data]),
-                        self.shape))
+                    if _C_AVAILABLE and s != 0.0:
+                        # Day 23: one C call for the scalar-div grad.
+                        # s == 0.0 keeps the Python path on purpose:
+                        # Python float division by zero raises
+                        # ZeroDivisionError, the C kernel would
+                        # return inf.
+                        raw = _scalar_grad_c(out.grad._data, s,
+                                             self.numel, 1)
+                    else:
+                        raw = array("f", [float(gv) / s
+                                          for gv in out.grad._data])
+                    self._accum(Tensor._from_raw(raw, self.shape))
             out._backward = _bw
             return out
         other = self._as_tensor(other)

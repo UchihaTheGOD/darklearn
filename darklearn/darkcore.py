@@ -488,6 +488,31 @@ def broadcast_op_c(a, b, rows: int, cols: int, op: int):
     return out
 
 
+def scalar_grad_c(g, s: float, n: int, op: int):
+    """One scalar elementwise grad via the C core.
+
+    ``g`` is the upstream grad, flat row-major, ``n`` elements;
+    ``s`` is the Python scalar the forward multiplied (op 0) or
+    divided (op 1) by. Returns an ``array('f')``: ``g * s`` or
+    ``g / s``. One Python->C crossing, each element computed in
+    double and stored as float32 — matches the Python list comps
+    in ``Tensor.__mul__`` / ``__truediv__``'s scalar ``_bw`` to
+    float32 rounding. Raises if C is unavailable. The caller only
+    uses op 1 when ``s != 0.0`` (Python float division by zero
+    raises ZeroDivisionError; the C kernel would return inf).
+    """
+    if not C_AVAILABLE:
+        raise RuntimeError("C core not built — run scripts/build_c.py, "
+                           "or use the pure-Python scalar grad instead")
+    if op not in (0, 1):
+        raise ValueError(f"scalar grad op must be 0 (mul) or 1 (div), "
+                         f"got {op}")
+    raw = _C.scalar_grad(g, s, n, op)
+    out = array("f")
+    out.frombytes(raw)
+    return out
+
+
 def accum_into_c(dst, src):
     """In-place ``dst[i] += src[i]`` via the C core.
 
@@ -1556,7 +1581,7 @@ __all__ = [
     "matmul_c", "matmul", "matmul_t_c", "matmul_fwd_c", "matmul_grads_c",
     "matmul_t_grads_c", "mul_grads_c", "gelu_grads_c", "gelu_fwd_c",
     "reduce_rows_c",
-    "broadcast_op_c",
+    "broadcast_op_c", "scalar_grad_c",
     "accum_into_c",
     "fused_linear_relu_raw", "fused_linear_relu_c", "fused_linear_relu",
     "fused_sgd_step", "fused_sgd_step_py", "fused_sgd_step_c",

@@ -175,6 +175,24 @@ def _time_reduce_rows(m, n, reps):
     return (time.perf_counter() - t0) / reps * 1000.0
 
 
+def _time_scalar_mul(m, n, reps):
+    """Forward + backward of ``(x * 0.5).sum()``, ms per call.
+
+    The Day 23 C kernel (``scalar_grad``: g * s in one call) vs the
+    Python list comp in the ``mul_scalar`` backward — Day 22's
+    profile made that closure the backward phase's top sink
+    (0.191s own over 4,020 calls per tiny-LM epoch). The forward
+    list comp is the same on both sides; the caller toggles
+    ``tensor._C_AVAILABLE`` to A/B the backward in one process.
+    """
+    x = Tensor.randn((m, n), seed=0, requires_grad=True)
+    t0 = time.perf_counter()
+    for _ in range(reps):
+        x.zero_grad()
+        (x * 0.5).sum().backward()
+    return (time.perf_counter() - t0) / reps * 1000.0
+
+
 def _time_broadcast_add(m, n, reps):
     """Forward only of ``x + b`` (m, n) + (n,), ms per call.
 
@@ -460,6 +478,24 @@ def main():
         tensor_mod._C_AVAILABLE = False  # force the Python loop
         try:
             ms_py = _time_reduce_rows(m, n, reps)
+        finally:
+            tensor_mod._C_AVAILABLE = True
+        print(f"  ({m},{n}): {ms_c:>9.3f} {ms_py:>9.3f} "
+              f"{ms_py / ms_c:>7.2f}x")
+    print("\nscalar mul forward+backward (x * 0.5).sum() "
+          "(ms/call, C vs Python):")
+    print(f"  {'shape':>18} {'C':>9} {'Python':>9} {'speedup':>8}")
+    for (m, n), reps in [((8, 64), 100), ((32, 32), 100),
+                         ((64, 64), 50)]:
+        if not dc.C_AVAILABLE:
+            print("  C core not built — Python numbers only")
+            ms_py = _time_scalar_mul(m, n, reps)
+            print(f"  ({m},{n}): {ms_py:>9.3f} (Python only)")
+            continue
+        ms_c = _time_scalar_mul(m, n, reps)
+        tensor_mod._C_AVAILABLE = False  # force the Python list comp
+        try:
+            ms_py = _time_scalar_mul(m, n, reps)
         finally:
             tensor_mod._C_AVAILABLE = True
         print(f"  ({m},{n}): {ms_c:>9.3f} {ms_py:>9.3f} "

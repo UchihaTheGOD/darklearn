@@ -15,7 +15,9 @@
  * tanh(u) values), plus the broadcast elementwise forward
  * (``broadcast_op``: out[i] = a[i] OP b[i % cols] — the bias-add),
  * plus the GELU forward (``gelu_fwd``: out and the saved tanh(u)
- * in one call, for the fused ``Tensor.gelu`` op).
+ * in one call, for the fused ``Tensor.gelu`` op), plus the scalar
+ * grad (``scalar_grad``: g*s or g/s in one call — the scalar
+ * mul/div backward).
  * No external libraries, only the C stdlib and the CPython C API.
  *
  * Inputs/outputs cross the boundary as raw float32 bytes: the Python
@@ -777,6 +779,66 @@ darkcore_broadcast_op(PyObject *self, PyObject *args)
     return out;
 }
 
+/* --- scalar grad -------------------------------------------------------- */
+/* scalar_grad(g, s, n, op) -> bytes
+ * The one grad a scalar elementwise backward needs: op 0 is
+ * ``g * s`` (the ``mul_scalar`` backward), op 1 is ``g / s`` (the
+ * ``div_scalar`` backward). Day 22's profile made the scalar-mul
+ * ``_bw`` the backward phase's top sink (0.191s own over 4,020
+ * calls per tiny-LM epoch — the ``[float(gv) * s for gv in ...]``
+ * list comp). Each element is computed in double and stored as
+ * float32 — the same rounding as the Python list comps. Division
+ * by zero is NOT handled here: the caller only uses op 1 when
+ * ``s != 0.0`` (Python float division by zero raises
+ * ZeroDivisionError, C would return inf — the op keeps its Python
+ * path for s == 0.0). Zero-size inputs return empty bytes.
+ */
+static PyObject *
+darkcore_scalar_grad(PyObject *self, PyObject *args)
+{
+    PyObject *g_obj;
+    double s;
+    Py_ssize_t n;
+    long op;
+    if (!PyArg_ParseTuple(args, "Odnl", &g_obj, &s, &n, &op))
+        return NULL;
+    if (n < 0) {
+        PyErr_SetString(PyExc_ValueError, "n must be >= 0");
+        return NULL;
+    }
+    if (op < 0 || op > 1) {
+        PyErr_SetString(PyExc_ValueError, "op must be 0 (mul) or 1 (div)");
+        return NULL;
+    }
+
+    Py_buffer g_buf;
+    if (get_float_buffer(g_obj, &g_buf, "g") < 0) return NULL;
+    if (check_len(&g_buf, n, "g") < 0) {
+        PyBuffer_Release(&g_buf);
+        return NULL;
+    }
+
+    PyObject *out = PyBytes_FromStringAndSize(
+        NULL, n * (Py_ssize_t)sizeof(float));
+    if (out == NULL) {
+        PyBuffer_Release(&g_buf);
+        return NULL;
+    }
+    float *g = (float *)g_buf.buf;
+    float *o = (float *)PyBytes_AS_STRING(out);
+
+    if (op == 0) {
+        for (Py_ssize_t i = 0; i < n; i++)
+            o[i] = (float)((double)g[i] * s);
+    } else {
+        for (Py_ssize_t i = 0; i < n; i++)
+            o[i] = (float)((double)g[i] / s);
+    }
+
+    PyBuffer_Release(&g_buf);
+    return out;
+}
+
 /* --- in-place accumulation -------------------------------------------- */
 /* accum(dst, src) -> None
  * In-place ``dst[i] += src[i]`` over len(dst) float32 elements.
@@ -1039,6 +1101,9 @@ static PyMethodDef DarkcoreMethods[] = {
      "broadcast_op(a, b, rows, cols, op) -> bytes: "
      "out[i] = a[i] OP b[i % cols], op 0=add, 1=sub, 2=mul — the "
      "(m, n) + (n,) bias-add forward (rows=1 is same-shape)."},
+    {"scalar_grad", darkcore_scalar_grad, METH_VARARGS,
+     "scalar_grad(g, s, n, op) -> bytes: "
+     "g * s (op 0) or g / s (op 1) — the scalar mul/div backward."},
     {"accum", darkcore_accum, METH_VARARGS,
      "accum(dst, src) -> None: in-place dst[i] += src[i] over "
      "float32 buffers of the same length."},

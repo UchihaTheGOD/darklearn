@@ -325,6 +325,106 @@ def test_getitem_grads_parity_and_gradcheck():
     print("test_getitem_grads_parity_and_gradcheck OK")
 
 
+# -- C scalar-mul / scalar-div grads (slice 4) ------------------------------
+
+def test_c_scalar_grad_matches():
+    # Kernel vs the Python list comps — hand values, random values,
+    # both ops, and the zero-size case. Double arithmetic in C,
+    # stored float32, so results match to float32 rounding.
+    if not dc.C_AVAILABLE:
+        print("SKIP test_c_scalar_grad_matches (C core not built)")
+        return
+    g = [1.0, 2.0, -3.0, 0.5, -0.25]
+    _close(list(dc.scalar_grad_c(array("f", g), 2.0, len(g), 0)),
+           [2.0, 4.0, -6.0, 1.0, -0.5])
+    _close(list(dc.scalar_grad_c(array("f", g), 2.0, len(g), 1)),
+           [0.5, 1.0, -1.5, 0.25, -0.125])
+    rng = random.Random(23)
+    for n in (8, 64, 512):
+        gv = [rng.uniform(-2, 2) for _ in range(n)]
+        s = rng.uniform(0.5, 3.0)
+        _close(list(dc.scalar_grad_c(array("f", gv), s, n, 0)),
+               [v * s for v in gv], tol=1e-6)
+        _close(list(dc.scalar_grad_c(array("f", gv), s, n, 1)),
+               [v / s for v in gv], tol=1e-6)
+    assert list(dc.scalar_grad_c(array("f", []), 2.0, 0, 0)) == []
+    try:
+        dc.scalar_grad_c(array("f", g), 2.0, len(g), 2)
+        raise AssertionError("op 2 did not raise")
+    except ValueError:
+        pass
+    dc.C_AVAILABLE = False
+    try:
+        dc.scalar_grad_c(array("f", g), 2.0, len(g), 0)
+        raise AssertionError("missing C core did not raise")
+    except RuntimeError:
+        pass
+    finally:
+        dc.C_AVAILABLE = True
+    print("test_c_scalar_grad_matches OK")
+
+
+def test_scalar_grad_backward_uses_c_kernel():
+    # The scalar mul/div backward takes the C path when the core
+    # is built (a spy counts the kernel calls, with the op it was
+    # given), and dividing by a zero scalar still raises
+    # ZeroDivisionError instead of returning inf.
+    if not dc.C_AVAILABLE:
+        print("SKIP test_scalar_grad_backward_uses_c_kernel "
+              "(C core not built)")
+        return
+    calls = []
+    real = tensor_mod._scalar_grad_c
+
+    def spy(g, s, n, op):
+        calls.append((s, n, op))
+        return real(g, s, n, op)
+
+    tensor_mod._scalar_grad_c = spy
+    try:
+        x = Tensor([1.0, 2.0, 3.0, 4.0], requires_grad=True)
+        (x * 2.0).sum().backward()
+        x.zero_grad()
+        (x / 4.0).sum().backward()
+    finally:
+        tensor_mod._scalar_grad_c = real
+    assert calls == [(2.0, 4, 0), (4.0, 4, 1)], \
+        f"scalar_grad calls wrong: {calls}"
+    try:
+        (Tensor([1.0, 2.0]) / 0.0).sum().backward()
+        raise AssertionError("x / 0.0 did not raise")
+    except ZeroDivisionError:
+        pass
+    print("test_scalar_grad_backward_uses_c_kernel OK")
+
+
+def test_scalar_grads_parity_and_gradcheck():
+    # C path vs Python fallback give the same grads, and gradchecks
+    # pass on both scalar ops.
+    vals = [0.5, -1.0, 1.5, 0.0]
+    a = Tensor(vals, requires_grad=True)
+    (a * 2.5).sum().backward()
+    c_grad = _flat(a.grad)
+    a.zero_grad()
+    (a / 2.5).sum().backward()
+    c_div = _flat(a.grad)
+    a.zero_grad()
+    tensor_mod._C_AVAILABLE = False
+    try:
+        (a * 2.5).sum().backward()
+        _close(_flat(a.grad), c_grad)
+        a.zero_grad()
+        (a / 2.5).sum().backward()
+        _close(_flat(a.grad), c_div)
+    finally:
+        tensor_mod._C_AVAILABLE = True
+    assert gradcheck(lambda v: (v * 2.5).sum(),
+                     Tensor(vals, requires_grad=True))
+    assert gradcheck(lambda v: (v / 2.5).sum(),
+                     Tensor(vals, requires_grad=True))
+    print("test_scalar_grads_parity_and_gradcheck OK")
+
+
 if __name__ == "__main__":
     test_c_broadcast_op_matches()
     test_broadcast_add_forward_and_grads()
@@ -336,4 +436,7 @@ if __name__ == "__main__":
     test_nn_gelu_uses_tensor_gelu()
     test_getitem_backward_uses_from_raw()
     test_getitem_grads_parity_and_gradcheck()
+    test_c_scalar_grad_matches()
+    test_scalar_grad_backward_uses_c_kernel()
+    test_scalar_grads_parity_and_gradcheck()
     print("day23 tests OK")
