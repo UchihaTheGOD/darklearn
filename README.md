@@ -166,7 +166,24 @@ controlled ones.
   `Tensor.__init__` inside backward fell 21,006 -> **14,574**
   calls in the profiled region — exactly the 6,432 narrow grads
   slice 1 removed. Constructions per epoch: **62,616** (audit;
-  was 69,048).
+  was 69,048). **Day 23:** the epoch is **2.36s**
+  (`profile_backward.py`: forward 1.00s, backward **0.70s,
+  29.9%**, clip+step 0.64s) and **2.46s**
+  (`profile_train_step.py`: forward 1.01s, backward+clip+step
+  1.46s) — forward fell below half the epoch for the first
+  time (56.0% -> 42.4%). `_broadcast_add` is gone from the
+  forward top 18 (was 0.554s own); `__add__` is 0.040s own
+  now, and `GELU.forward` no longer appears as a separate
+  line (it is one fused node). The backward machinery's top
+  sink is now the same-shape `__mul__._bw` (0.168s
+  cumulative over 2,010 calls); the scalar-mul `_bw` is
+  0.048s cumulative over 804 calls (was 0.191s own over
+  4,020 — the GELU composition no longer uses it).
+  Constructions per epoch: **54,576** (audit; was 62,616 —
+  the fused GELU removed 5,628 graph nodes and the getitem
+  backward site). The audit's top remaining backward
+  construction site is `softmax._bw` (1,608 calls) — the
+  Day 24 lead.
 - **C row-reduction** (Day 21): one C call for the column sums a
   broadcast grad reduction needs (`reduce_rows`: out[c] =
   sum_r g[r*cols+c], double accumulation in row order).
@@ -233,6 +250,53 @@ controlled ones.
   `narrow` 0.388s cumulative over 6,432 calls. The Day 23 lead
   is the broadcast-add path (a C bias-add, the same shape as
   the row-reduction win) and the GELU forward.
+- **C broadcast-op** (Day 23): one C call for the elementwise
+  add/sub/mul forward (`broadcast_op`: out[i] = a[i] OP
+  b[i % cols]; rows=1 is same-shape, rows=m, cols=n is the
+  (m, n) + (n,) bias-add). `Tensor.__add__` / `__sub__` use it
+  for same-shape and for the bias-add case; `__mul__` uses it
+  for same-shape only (the broadcast mul backward reads the
+  expanded lists, so its forward keeps them). Division is not
+  an op — Python float division by zero raises, C would return
+  inf. `bench_backward.py`, forward only: **8.3x** at (8,16),
+  **12.4x** at (8,64), **30.8x** at (8,384) vs the Python
+  expansion list + zip list comp.
+- **Fused `Tensor.gelu()`** (Day 23): one graph node instead
+  of the seven composed ops, with the C `gelu_fwd` forward
+  (out and the saved tanh in one call) and the C `gelu_grads`
+  backward from Day 22; `nn.GELU` uses it. Matches the
+  composition to 3e-8. `bench_backward.py`, forward+backward
+  per call: **3.2x** at (8,16), **5.3x** at (8,64), **6.1x**
+  at (64,64) vs the Python loops — and the pure-Python fused
+  op alone already removes 5,628 graph nodes per epoch (the
+  seven-op composition is gone from the audit).
+- **``__getitem__._bw`` via ``_from_raw``** (Day 23): the
+  getitem backward's grad scatter is built as a zeroed
+  `array('f')` directly and wrapped with `_from_raw`, the
+  same treatment narrow got on Day 22. The 804-call backward
+  site is gone from the audit table; the next site of the
+  same shape is `gather_rows._bw` (402 calls) and
+  `softmax._bw` (1,608).
+- **C scalar grads** (Day 23): one C call (`scalar_grad`:
+  g*s or g/s) for the `mul_scalar` / `div_scalar` backward.
+  `bench_backward.py`, forward+backward per call: **1.9x**
+  at (8,64), **1.4x** at (32,32), **1.5x** at (64,64) —
+  modest, because the forward list comp and the Tensor
+  construction remain. Dividing by a zero scalar keeps the
+  Python path so `ZeroDivisionError` still raises.
+- **The tape's lead is gone again** (Day 23 — the Day 17
+  lesson, in reverse): the four slices above are all
+  Tensor-engine wins, and the Tensor engine is ~2.6x faster
+  on the transformer bench than on Day 22 (2.42 vs 6.35–6.40
+  ms/step) while the tape barely moved. Tape/Tensor ratios,
+  three runs: transformer **1.39–1.64x**, shallow MLP
+  **1.28–1.35x**, deep MLP **0.97–1.29x** — the tape is slower
+  on the transformer and the shallow MLP, ~parity on the
+  deep one. Both engines still agree on the final loss to
+  0.0000 on all three graphs. The tape block itself is
+  3.98 ms/step (Day 22: 4.08), backward 1.09 ms/step
+  (27.5%); its biggest remaining Python branch is still
+  tanh (0.106 ms on Day 22).
 - **C elementwise-mul grads** (Day 19): one C call for both grads
   of a same-shape `a * b` backward (`mul_grads`: G * B and G * A).
   `bench_backward.py`: 1.7–1.9x per mul call vs the Python list

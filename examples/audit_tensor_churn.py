@@ -60,9 +60,10 @@ HERE = Path(__file__).resolve().parent
 # Day 14 baseline (2026-11-29, after the _accum ownership fix):
 # Day 16 baseline (2026-12-01, after shared grads + copy-on-write):
 # Day 17 baseline (2026-12-02, before the __init__ fast path):
-BASELINE_INIT = 105195
+# Day 23 baseline (2026-12-08, after the fused GELU + getitem _from_raw):
+BASELINE_INIT = 54576
 BASELINE_DETACH = 51
-BASELINE_FLATTEN = 93588
+BASELINE_FLATTEN = 504
 
 
 def _op_of_bw_frame(frame):
