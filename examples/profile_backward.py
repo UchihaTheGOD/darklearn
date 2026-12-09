@@ -128,9 +128,61 @@ def filtered_backward_machinery(profile_text):
     return "\n".join(lines)
 
 
+def mul_sites(trainer, train_loader):
+    """Count ``__mul__`` calls in one epoch, by shape case.
+
+    Day 24: the same-shape ``__mul__._bw`` is the backward phase's
+    top sink (0.229s cumulative over 2,010 calls in the Day 24
+    baseline), and the same-shape C kernel (``mul_grads``, Day 19)
+    already covers part of it — this answers which sites dominate
+    and whether the C path covers them. The counting wrapper only
+    records shapes; the training code itself is untouched.
+    """
+    from collections import Counter
+
+    from darklearn import Tensor
+
+    counts = Counter()
+    orig_mul = Tensor.__mul__
+
+    def counting_mul(self, other):
+        if isinstance(other, Tensor):
+            if self.shape == other.shape:
+                counts["same-shape"] += 1
+            elif (len(self.shape) == 2 and len(other.shape) == 1
+                    and self.shape[1] == other.shape[0]):
+                counts["broadcast (m,n)*(n,)"] += 1
+            elif (len(other.shape) == 2 and len(self.shape) == 1
+                    and other.shape[1] == self.shape[0]):
+                counts["broadcast (n,)*(m,n)"] += 1
+            else:
+                counts[f"other {self.shape}*{other.shape}"] += 1
+        else:
+            counts["scalar"] += 1
+        return orig_mul(self, other)
+
+    model, loss_fn = trainer.model, trainer.loss_fn
+    model.train()
+    trainer.optimizer.zero_grad()
+    Tensor.__mul__ = counting_mul
+    try:
+        for xb, yb in train_loader:
+            x, y = lm_batch((xb, yb))
+            loss = loss_fn(model(x), y)
+            loss.backward()
+            trainer.optimizer.zero_grad()
+    finally:
+        Tensor.__mul__ = orig_mul
+    return counts
+
+
 def main():
     tok, train_loader = build()
     trainer = fresh_trainer(tok)
+
+    print("\\n== mul sites, one epoch (which __mul__ calls, by case) ==")
+    for case, n in mul_sites(fresh_trainer(tok), train_loader).most_common():
+        print(f"  {case:>24}: {n}")
 
     print("\n== phase breakdown, one epoch, per-batch timers ==")
     fwd_s, bwd_s, step_s, n = phase_timings(trainer, train_loader)

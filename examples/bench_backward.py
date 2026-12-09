@@ -47,6 +47,12 @@ before/after numbers are comparable:
   tape TransformerBlock step (0.166 ms in isolation, 4.2% of
   a 3.94 ms step) — this section is the number that decides
   whether the C grads close that gap.
+- broadcast mul (Day 24): the (m, n) * (n,) LayerNorm gamma
+  backward — one C ``mul_grads_broadcast`` call for both grads
+  vs two Python list comps over expanded lists plus a row
+  reduction, same toggle. Day 24's mul-site profile found
+  1,608 of the epoch's 2,010 muls are this broadcast, and the
+  same-shape ``mul_grads`` kernel does not cover them.
 
     python3 examples/bench_backward.py
 
@@ -129,10 +135,33 @@ def _time_mul(m, n, reps):
 
     Same-shape elementwise mul — the case the Day 19 C kernel
     (``mul_grads``: G * B and G * A in one call) covers. The
-    broadcast cases keep the Python path.
+    (m, n) * (n,) broadcast case keeps the Python path here — it
+    has its own helper below (Day 24), and the reversed
+    (n,) * (m, n) orientation still keeps the Python path.
     """
     a = Tensor.randn((m, n), seed=0, requires_grad=True)
     b = Tensor.randn((m, n), seed=1, requires_grad=True)
+    t0 = time.perf_counter()
+    for _ in range(reps):
+        a.zero_grad()
+        b.zero_grad()
+        (a * b).sum().backward()
+    return (time.perf_counter() - t0) / reps * 1000.0
+
+
+def _time_mul_broadcast(m, n, reps):
+    """Forward + backward of ``a * b`` summed, ms per call, where
+    ``a`` is (m, n) and ``b`` is (n,) — the LayerNorm gamma
+    broadcast.
+
+    Day 24's mul-site profile found 1,608 of the epoch's 2,010
+    muls are this case, and the same-shape ``mul_grads`` kernel
+    does not cover them. The C path is one
+    ``mul_grads_broadcast`` call for both grads; the Python path
+    is two list comps over expanded lists plus a row reduction.
+    """
+    a = Tensor.randn((m, n), seed=0, requires_grad=True)
+    b = Tensor.randn((n,), seed=1, requires_grad=True)
     t0 = time.perf_counter()
     for _ in range(reps):
         a.zero_grad()
@@ -448,6 +477,23 @@ def main():
         finally:
             tensor_mod._C_AVAILABLE = True
         print(f"  ({m},{n}): {ms_c:>9.2f} {ms_py:>9.2f} "
+              f"{ms_py / ms_c:>7.2f}x")
+    print("\\nbroadcast mul (m, n) * (n,) forward+backward (ms/call, C vs Python):")
+    print(f"  {'shape':>18} {'C':>9} {'Python':>9} {'speedup':>8}")
+    for (m, n), reps in [((8, 16), 200), ((8, 64), 200),
+                         ((8, 384), 100)]:
+        if not dc.C_AVAILABLE:
+            print("  C core not built — Python numbers only")
+            ms_py = _time_mul_broadcast(m, n, reps)
+            print(f"  ({m},{n})*(n,): {ms_py:>9.2f} (Python only)")
+            continue
+        ms_c = _time_mul_broadcast(m, n, reps)
+        tensor_mod._C_AVAILABLE = False  # force the Python list comps
+        try:
+            ms_py = _time_mul_broadcast(m, n, reps)
+        finally:
+            tensor_mod._C_AVAILABLE = True
+        print(f"  ({m},{n})*(n,): {ms_c:>9.2f} {ms_py:>9.2f} "
               f"{ms_py / ms_c:>7.2f}x")
     print("\nTensor._accum (ms/call, C vs Python += loop):")
     print(f"  {'n':>18} {'C':>9} {'Python':>9} {'speedup':>8}")

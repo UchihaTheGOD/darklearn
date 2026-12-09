@@ -510,6 +510,95 @@ darkcore_mul_grads(PyObject *self, PyObject *args)
     return res;
 }
 
+/* --- broadcast mul grads ------------------------------------------------- */
+/* mul_grads_broadcast(g, a, b, rows, cols) -> (bytes, bytes)
+ * Both grads for C = A * B where A is (rows, cols) and B is (cols,)
+ * — the LayerNorm gamma broadcast (``(m, n) * (n,)``). grad_a is
+ * (rows, cols), grad_a[i] = g[i] * b[i % cols]; grad_b is (cols,),
+ * grad_b[j] = sum_r g[r*cols+j] * a[r*cols+j], accumulated in row
+ * order — the same order as the Python reduce loop in
+ * Tensor.__mul__._bw's broadcast branch via _reduce_grad, so results
+ * match to float32 rounding. Day 24's mul-site profile: 1,608 of the
+ * epoch's 2,010 muls are this broadcast (LayerNorm gamma), and the
+ * same-shape mul_grads kernel does not cover them — their backward
+ * still ran two Python list comps over expanded lists plus a row
+ * reduction. Each element is computed in double and stored as
+ * float32 — the same rounding as the Python list comps. Zero-size
+ * inputs return empty bytes.
+ */
+static PyObject *
+darkcore_mul_grads_broadcast(PyObject *self, PyObject *args)
+{
+    PyObject *g_obj, *a_obj, *b_obj;
+    Py_ssize_t rows, cols;
+    if (!PyArg_ParseTuple(args, "OOOnn", &g_obj, &a_obj, &b_obj, &rows,
+                          &cols))
+        return NULL;
+    if (rows < 0 || cols < 0) {
+        PyErr_SetString(PyExc_ValueError, "rows and cols must be >= 0");
+        return NULL;
+    }
+
+    Py_buffer g_buf, a_buf, b_buf;
+    if (get_float_buffer(g_obj, &g_buf, "g") < 0) return NULL;
+    if (get_float_buffer(a_obj, &a_buf, "a") < 0) {
+        PyBuffer_Release(&g_buf);
+        return NULL;
+    }
+    if (get_float_buffer(b_obj, &b_buf, "b") < 0) {
+        PyBuffer_Release(&g_buf);
+        PyBuffer_Release(&a_buf);
+        return NULL;
+    }
+    if (check_len(&g_buf, rows * cols, "g") < 0 ||
+        check_len(&a_buf, rows * cols, "a") < 0 ||
+        check_len(&b_buf, cols, "b") < 0) {
+        PyBuffer_Release(&g_buf);
+        PyBuffer_Release(&a_buf);
+        PyBuffer_Release(&b_buf);
+        return NULL;
+    }
+
+    PyObject *ga_out = PyBytes_FromStringAndSize(
+        NULL, rows * cols * (Py_ssize_t)sizeof(float));
+    PyObject *gb_out = PyBytes_FromStringAndSize(
+        NULL, cols * (Py_ssize_t)sizeof(float));
+    if (ga_out == NULL || gb_out == NULL) {
+        Py_XDECREF(ga_out);
+        Py_XDECREF(gb_out);
+        PyBuffer_Release(&g_buf);
+        PyBuffer_Release(&a_buf);
+        PyBuffer_Release(&b_buf);
+        return NULL;
+    }
+    float *g = (float *)g_buf.buf;
+    float *a = (float *)a_buf.buf;
+    float *b = (float *)b_buf.buf;
+    float *ga = (float *)PyBytes_AS_STRING(ga_out);
+    float *gb = (float *)PyBytes_AS_STRING(gb_out);
+
+    for (Py_ssize_t i = 0; i < rows * cols; i++)
+        ga[i] = (float)((double)g[i] * (double)b[i % cols]);
+    /* grad_b accumulates in double, in row order per column, and
+     * is stored as float32 once at the end — the same rounding as
+     * the Python reduce loop (which sums Python floats and converts
+     * once). Rounding per row would drift from it. */
+    for (Py_ssize_t j = 0; j < cols; j++) {
+        double acc = 0.0;
+        for (Py_ssize_t r = 0; r < rows; r++)
+            acc += (double)g[r * cols + j] * (double)a[r * cols + j];
+        gb[j] = (float)acc;
+    }
+
+    PyBuffer_Release(&g_buf);
+    PyBuffer_Release(&a_buf);
+    PyBuffer_Release(&b_buf);
+    PyObject *res = PyTuple_Pack(2, ga_out, gb_out);
+    Py_DECREF(ga_out);
+    Py_DECREF(gb_out);
+    return res;
+}
+
 /* --- GELU grad -------------------------------------------------------- */
 /* gelu_grads(g, x, t, n, c, a) -> bytes
  * The one grad a fused tape GELU backward needs, given the upstream
@@ -1086,6 +1175,10 @@ static PyMethodDef DarkcoreMethods[] = {
     {"mul_grads", darkcore_mul_grads, METH_VARARGS,
      "mul_grads(g, a, b, n) -> (bytes, bytes): "
      "grad_a = G * B, grad_b = G * A for a same-shape mul backward."},
+    {"mul_grads_broadcast", darkcore_mul_grads_broadcast, METH_VARARGS,
+     "mul_grads_broadcast(g, a, b, rows, cols) -> (bytes, bytes): "
+     "grad_a = G * B (rows, cols), grad_b = column sums of G * A "
+     "for an (m, n) * (n,) broadcast mul backward."},
     {"gelu_grads", darkcore_gelu_grads, METH_VARARGS,
      "gelu_grads(g, x, t, n, c, a) -> bytes: "
      "the exact-tanh GELU grad from the upstream grad, the live "

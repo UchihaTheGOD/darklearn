@@ -389,6 +389,34 @@ def mul_grads_c(g, a, b, n: int):
     return ga, gb
 
 
+def mul_grads_broadcast_c(g, a, b, rows: int, cols: int):
+    """Both elementwise-mul grads for ``C = A * B`` via the C core,
+    where ``A`` is (rows, cols) and ``B`` is (cols,) — the LayerNorm
+    gamma broadcast.
+
+    ``g`` is the upstream grad, ``a`` and ``b`` the two operands,
+    all flat row-major. Returns ``(grad_a, grad_b)`` as
+    ``array('f')``: ``grad_a`` is (rows, cols),
+    ``grad_a[i] = g[i] * b[i % cols]``; ``grad_b`` is (cols,),
+    ``grad_b[j] = sum_r g[r*cols+j] * a[r*cols+j]`` accumulated in
+    row order. One Python->C crossing for both grads, computed in
+    double and stored as float32 — matches
+    ``Tensor.__mul__._bw``'s Python list comps + row reduction to
+    float32 rounding. Raises if C is unavailable. The caller only
+    uses this kernel for the (m, n) * (n,) broadcast; the reversed
+    (n,) * (m, n) orientation keeps the Python path.
+    """
+    if not C_AVAILABLE:
+        raise RuntimeError("C core not built — run scripts/build_c.py, "
+                           "or use the pure-Python mul backward instead")
+    raw_ga, raw_gb = _C.mul_grads_broadcast(g, a, b, rows, cols)
+    ga = array("f")
+    ga.frombytes(raw_ga)
+    gb = array("f")
+    gb.frombytes(raw_gb)
+    return ga, gb
+
+
 def gelu_grads_c(g, x, t, n: int):
     """The exact-tanh GELU grad via the C core.
 
@@ -466,15 +494,18 @@ def broadcast_op_c(a, b, rows: int, cols: int, op: int):
     ``out[i] = a[i] OP b[i % cols]``. ``op`` is 0 (add), 1 (sub) or
     2 (mul); anything else raises ``ValueError``. ``rows=1``,
     ``cols=n`` is the same-shape case; ``rows=m``, ``cols=n`` is
-    the (m, n) + (n,) bias-add case. One Python->C crossing,
-    each element computed in double and stored as float32 —
-    matches ``Tensor.__add__`` / ``__sub__`` / ``__mul__``'s Python
-    list comps to float32 rounding. Raises if C is unavailable.
-    Division is not an op here (Python float division by zero
-    raises, C would return inf) — ``div`` keeps its Python path.
-    The caller only uses this kernel when ``self`` is the matrix
-    (same-shape, or (m, n) + (n,)); the (n,) + (m, n) orientation
-    and the 0-d case keep the Python path.
+    the (m, n) + (n,) bias-add case; ``rows=n``, ``cols=1`` is a
+    scalar ``b`` broadcast over ``n`` elements. One Python->C
+    crossing, each element computed in double and stored as
+    float32 — matches ``Tensor.__add__`` / ``__sub__`` /
+    ``__mul__``'s Python list comps to float32 rounding. Raises if
+    C is unavailable. Division is not an op here (Python float
+    division by zero raises, C would return inf) — ``div`` keeps
+    its Python path. The kernel's operand order is fixed (matrix
+    first, row second), so a caller with the reversed orientation
+    swaps commutative operands itself or keeps the Python path —
+    ``Tensor`` only calls it with ``self`` as the matrix, the tape
+    (``_elementwise_c``) swaps add/mul and keeps Python for sub.
     """
     if not C_AVAILABLE:
         raise RuntimeError("C core not built — run scripts/build_c.py, "
@@ -666,6 +697,48 @@ def _broadcast_pair(a, b):
         return array("f", [float(a._data[c]) for _ in range(rows)
                            for c in range(cols)]), b._data, b.shape
     raise ValueError(f"cannot broadcast {a.shape} and {b.shape}")
+
+
+def _elementwise_c(a, b, op):
+    """Forward of a tape elementwise op via the C broadcast kernel.
+
+    Returns ``(out_array, shape)`` or ``None`` when the C path does
+    not apply. ``op`` is 0 (add), 1 (sub) or 2 (mul) — the ops
+    ``broadcast_op_c`` supports; div returns ``None`` (the kernel
+    has no div: Python float division by zero raises, C would
+    return inf). The kernel computes ``out[i] = x[i] OP y[i % cols]``
+    with ``x`` the matrix and ``y`` one row, so the matrix must come
+    first: same-shape and (m, n) OP (n,) use it directly, a scalar
+    operand rides as cols=1, and the reversed (n,) OP (m, n)
+    orientation swaps the operands for the commutative ops
+    (add/mul) and keeps the Python path for sub. Incompatible
+    shapes return ``None`` so the Python path raises as before.
+    Safe for the tape backward: backward recomputes its expansions
+    from the live operand arrays (``_expand_into``), so the
+    forward's expanded lists are never needed — unlike
+    ``Tensor.__mul__``, whose Python-fallback backward reads them.
+    """
+    if not C_AVAILABLE or op not in (0, 1, 2):
+        return None
+    if a.shape == b.shape:
+        return broadcast_op_c(a._data, b._data, 1, a.numel, op), a.shape
+    if b.shape == ():
+        # Scalar on the right: cols=1, so b[i % 1] is always b[0].
+        # (Both-scalar is same-shape above, so a is 1-d/2-d here.)
+        return broadcast_op_c(a._data, b._data, a.numel, 1, op), a.shape
+    if a.shape == ():
+        if op in (0, 2):  # commutative: swap so the matrix is first
+            return broadcast_op_c(b._data, a._data, b.numel, 1, op), b.shape
+        return None  # scalar - matrix keeps the Python path
+    if len(a.shape) == 2 and len(b.shape) == 1 and a.shape[1] == b.shape[0]:
+        rows, cols = a.shape
+        return broadcast_op_c(a._data, b._data, rows, cols, op), a.shape
+    if len(b.shape) == 2 and len(a.shape) == 1 and b.shape[1] == a.shape[0]:
+        if op in (0, 2):  # commutative: swap so the matrix is first
+            rows, cols = b.shape
+            return broadcast_op_c(b._data, a._data, rows, cols, op), b.shape
+        return None  # row - matrix keeps the Python path
+    return None
 
 
 class Tape:
@@ -1205,8 +1278,20 @@ class CoreTensor:
 
     def __add__(self, other):
         other = self._as_core(other)
-        a_flat, b_flat, shape = _broadcast_pair(self, other)
-        out = array("f", [float(a) + float(b) for a, b in zip(a_flat, b_flat)])
+        # Day 24: the C broadcast kernel does the forward in one
+        # call when the shapes fit (same-shape, scalar, or the
+        # (m, n) + (n,) broadcast) — the tape block's forward is
+        # 62.7% of its step and adds are its biggest aggregate
+        # Python cost (7 records, 0.170 ms each in isolation).
+        # The Python list comp stays as the fallback (and for the
+        # reversed sub orientation, which the kernel cannot do).
+        got = _elementwise_c(self, other, 0)
+        if got is None:
+            a_flat, b_flat, shape = _broadcast_pair(self, other)
+            out = array("f", [float(a) + float(b)
+                              for a, b in zip(a_flat, b_flat)])
+        else:
+            out, shape = got
         tape, _ = self._tape_for(other)
         if tape is None:
             return CoreTensor(out, shape)
@@ -1217,8 +1302,15 @@ class CoreTensor:
 
     def __mul__(self, other):
         other = self._as_core(other)
-        a_flat, b_flat, shape = _broadcast_pair(self, other)
-        out = array("f", [float(a) * float(b) for a, b in zip(a_flat, b_flat)])
+        # Day 24: same C forward as __add__ (mul is op 2) — the
+        # block's 2 mul records are 0.176 ms each in isolation.
+        got = _elementwise_c(self, other, 2)
+        if got is None:
+            a_flat, b_flat, shape = _broadcast_pair(self, other)
+            out = array("f", [float(a) * float(b)
+                              for a, b in zip(a_flat, b_flat)])
+        else:
+            out, shape = got
         tape, _ = self._tape_for(other)
         if tape is None:
             return CoreTensor(out, shape)
@@ -1229,8 +1321,16 @@ class CoreTensor:
 
     def __sub__(self, other):
         other = self._as_core(other)
-        a_flat, b_flat, shape = _broadcast_pair(self, other)
-        out = array("f", [float(a) - float(b) for a, b in zip(a_flat, b_flat)])
+        # Day 24: same C forward as __add__ (sub is op 1). The
+        # reversed (n,) - (m, n) orientation keeps the Python path
+        # — the kernel's operand order cannot express it.
+        got = _elementwise_c(self, other, 1)
+        if got is None:
+            a_flat, b_flat, shape = _broadcast_pair(self, other)
+            out = array("f", [float(a) - float(b)
+                              for a, b in zip(a_flat, b_flat)])
+        else:
+            out, shape = got
         tape, _ = self._tape_for(other)
         if tape is None:
             return CoreTensor(out, shape)
@@ -1241,6 +1341,9 @@ class CoreTensor:
 
     def __truediv__(self, other):
         other = self._as_core(other)
+        # No C forward for div (the kernel has no div op: Python
+        # float division by zero raises ZeroDivisionError, C would
+        # return inf) — the Python list comp is the only path.
         a_flat, b_flat, shape = _broadcast_pair(self, other)
         out = array("f", [float(a) / float(b) for a, b in zip(a_flat, b_flat)])
         tape, _ = self._tape_for(other)
@@ -1579,7 +1682,8 @@ __all__ = [
     "BufferPool", "Tape", "CoreTensor",
     "matmul_tiled", "matmul_tiled_into", "matmul_rows", "matmul_rows_into",
     "matmul_c", "matmul", "matmul_t_c", "matmul_fwd_c", "matmul_grads_c",
-    "matmul_t_grads_c", "mul_grads_c", "gelu_grads_c", "gelu_fwd_c",
+    "matmul_t_grads_c", "mul_grads_c", "mul_grads_broadcast_c",
+    "gelu_grads_c", "gelu_fwd_c",
     "reduce_rows_c",
     "broadcast_op_c", "scalar_grad_c",
     "accum_into_c",
