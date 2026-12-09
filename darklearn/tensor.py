@@ -32,6 +32,7 @@ try:
     from .darkcore import matmul_grads_c as _matmul_grads_c
     from .darkcore import matmul_t_grads_c as _matmul_t_grads_c
     from .darkcore import mul_grads_c as _mul_grads_c
+    from .darkcore import mul_grads_broadcast_c as _mul_grads_broadcast_c
     from .darkcore import reduce_rows_c as _reduce_rows_c
     from .darkcore import broadcast_op_c as _broadcast_op_c
     from .darkcore import scalar_grad_c as _scalar_grad_c
@@ -45,6 +46,7 @@ except Exception:  # pragma: no cover - C core missing / old build
     _matmul_grads_c = None
     _matmul_t_grads_c = None
     _mul_grads_c = None
+    _mul_grads_broadcast_c = None
     _reduce_rows_c = None
     _broadcast_op_c = None
     _scalar_grad_c = None
@@ -584,6 +586,34 @@ class Tensor:
                     other._accum(self._reduce_grad(gb, other.shape),
                                  _shared=True)
                 return
+            if (_C_AVAILABLE and len(self.shape) == 2
+                    and len(other.shape) == 1
+                    and self.shape[1] == other.shape[0]):
+                # Day 24: one C call for both grads of the (m, n) *
+                # (n,) broadcast — the LayerNorm gamma case. The
+                # mul-site profile (see examples/profile_backward.py)
+                # found 1,608 of the epoch's 2,010 muls are this
+                # case, and the same-shape kernel above does not
+                # cover them: their backward ran two Python list
+                # comps over expanded lists plus a row reduction.
+                # grad_a is (m, n), grad_b is the (n,) column sums.
+                # The C arrays are fresh — _from_raw takes
+                # ownership, no copy, no __init__ overhead — and
+                # _reduce_grad is the free same-shape pass-through
+                # on both sides. The reversed (n,) * (m, n) case
+                # keeps the Python path below.
+                rows, cols = self.shape
+                ga_raw, gb_raw = _mul_grads_broadcast_c(
+                    g._data, self._data, other._data, rows, cols)
+                if self.requires_grad:
+                    ga = Tensor._from_raw(ga_raw, self.shape)
+                    self._accum(self._reduce_grad(ga, self.shape),
+                                _shared=True)
+                if other.requires_grad:
+                    gb = Tensor._from_raw(gb_raw, other.shape)
+                    other._accum(self._reduce_grad(gb, other.shape),
+                                 _shared=True)
+                return
             if self.requires_grad:
                 # Day 21: same fast constructor as the C path — the
                 # list comp still builds the values, __init__ is skipped.
@@ -1081,7 +1111,13 @@ class Tensor:
                 dot = sum(gi * si for gi, si in zip(g, s))
                 for i, gi, si in zip(sl, g, s):
                     g_flat[i] = si * (gi - dot)
-            self._accum(Tensor(g_flat, shape=self.shape))
+            # Day 24: the grad array is built directly and wrapped
+            # with _from_raw — the Jacobian loops stay, but the
+            # Tensor.__init__ call goes (this was 1,608
+            # constructions/epoch, the top remaining backward
+            # construction site). The array is fresh, so _accum may
+            # take ownership of it (Day 14 rule).
+            self._accum(Tensor._from_raw(array("f", g_flat), self.shape))
         out._backward = _bw
         return out
 
@@ -1264,11 +1300,17 @@ class Tensor:
 
         def _bw():
             if out.grad is not None and self.requires_grad:
-                g = [0.0] * self.numel
+                # Day 24: same _from_raw treatment as narrow /
+                # getitem (Days 22/23) — the grad scatter is built
+                # as a zeroed array directly, so the Tensor.__init__
+                # call goes (this was 402 constructions/epoch).
+                # The array is fresh, so _accum may take ownership
+                # of it (Day 14 rule).
+                g = array("f", bytes(4 * self.numel))
                 for r, i in enumerate(idxs):
                     for c in range(cols):
                         g[i * cols + c] += float(out.grad._data[r * cols + c])
-                self._accum(Tensor(g, shape=self.shape))
+                self._accum(Tensor._from_raw(g, self.shape))
         out._backward = _bw
         return out
 
