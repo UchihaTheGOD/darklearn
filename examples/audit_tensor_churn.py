@@ -61,7 +61,9 @@ HERE = Path(__file__).resolve().parent
 # Day 16 baseline (2026-12-01, after shared grads + copy-on-write):
 # Day 17 baseline (2026-12-02, before the __init__ fast path):
 # Day 23 baseline (2026-12-08, after the fused GELU + getitem _from_raw):
-BASELINE_INIT = 54576
+# Day 24 baseline (2026-12-09, after softmax/gather_rows _from_raw
+# + the broadcast mul kernel):
+BASELINE_INIT = 50958
 BASELINE_DETACH = 51
 BASELINE_FLATTEN = 504
 
@@ -180,9 +182,9 @@ def main():
     total = counts["init_total"]
     print(f"\none epoch: {elapsed:.2f}s (counters on), "
           f"{total} Tensor.__init__ calls "
-          f"(Day 16 baseline: {BASELINE_INIT})")
+          f"(Day 24 baseline: {BASELINE_INIT})")
     print(f"detach calls: {counts['detach_total']} "
-          f"(Day 16 baseline: {BASELINE_DETACH})")
+          f"(Day 24 baseline: {BASELINE_DETACH})")
     print(f"_flatten calls: {flat_counts['total']} "
           f"(Day 17 baseline: {BASELINE_FLATTEN}, "
           f"top-level from __init__: "
