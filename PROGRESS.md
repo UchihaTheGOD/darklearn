@@ -3089,3 +3089,224 @@ C GELU grads, forward profile)
 5. Re-profile the tiny-LM epoch after 1–2 and report whether
    forward's share of the epoch moved.
 6. Write Day 24 entry in this file. Keep each slice to its own small commit.
+
+### Day 25 — next tasks (Month 6 — optimise, profile-guided)
+1. Forward's top own-time sink is now `layer_norm` (0.400s own,
+   1,608 calls — the Python mean/var loops): try a C layer_norm
+   forward (or a C mean/var) + re-profile the forward phase.
+2. `softmax._bw` is the #2 backward sink (0.200s cumulative,
+   1,608 calls — the Jacobian Python loops; only the construction
+   went on Day 24): try a C softmax-grad kernel + re-profile the
+   backward phase.
+3. `narrow._bw2` is the top backward sink (0.214s cumulative,
+   6,432 calls — the scatter loops remain): try a C scatter for
+   the narrow grad + re-profile.
+4. Tape: the biggest remaining Python forward branch is the fused
+   GELU forward (0.204 ms) and the biggest backward branch is
+   tanh (0.143 ms) — try a C tanh forward / C tape GELU forward
+   (reuse `gelu_fwd_c`) + re-profile the tape block.
+5. Re-profile the tiny-LM epoch after 1–2 and report whether
+   forward's share of the epoch moved.
+6. Write Day 25 entry in this file. Keep each slice to its own small commit.
+
+## Day 24 — 2026-12-09 — v0.1.0-day24 (Month 6 — softmax/gather _from_raw, C broadcast mul grads, C tape elementwise forward)
+
+### Built
+- `Tensor.softmax._bw` via `_from_raw` (`darklearn/tensor.py`):
+  the Jacobian loops stay, but the grad list is converted with
+  `array("f", g_flat)` and wrapped with `Tensor._from_raw`
+  instead of going through `Tensor.__init__` — the same
+  treatment narrow (Day 22) and getitem (Day 23) got. The array
+  is fresh, so `_accum` may take ownership of it (Day 14 rule).
+- `Tensor.gather_rows._bw` via `_from_raw`
+  (`darklearn/tensor.py`): the grad scatter is built as a zeroed
+  `array("f", bytes(4 * numel))` directly (the `+=` scatter loops
+  stay) and wrapped with `Tensor._from_raw`.
+- C broadcast mul grads (`darklearn/_darkcore.c` +
+  `darklearn/darkcore.py`): new `mul_grads_broadcast(g, a, b,
+  rows, cols)` kernel returning `(G * B, column sums of G * A)`
+  in one call — grad_b accumulates in double in row order per
+  column and is stored as float32 once at the end (the same
+  rounding as the Python reduce loop, which sums Python floats
+  and converts once; rounding per row would have drifted from
+  it). `mul_grads_broadcast_c` wrapper + export (also added to
+  `darklearn/__init__.py`). `Tensor.__mul__._bw` uses it for
+  the (m, n) * (n,) broadcast — the LayerNorm gamma case. The
+  reversed (n,) * (m, n) orientation keeps the Python path.
+  `examples/profile_backward.py` gains a `mul_sites()` section
+  that counts `__mul__` calls by shape case over one epoch
+  (same-shape / broadcast / reversed / scalar).
+- C tape elementwise forward (`darklearn/darkcore.py`): new
+  `_elementwise_c(a, b, op)` helper — same-shape, scalar
+  (cols=1), (m, n) OP (n,), and the reversed orientation with
+  swapped operands for the commutative ops, all via the Day 23
+  `broadcast_op_c` kernel. `CoreTensor.__add__` / `__mul__` /
+  `__sub__` use it; div keeps the Python path (no div op in
+  the kernel) and the reversed row-minus-matrix sub does too.
+  Safe because the tape backward recomputes its expansions
+  from the live operand arrays (`_expand_into`) — unlike
+  `Tensor.__mul__`, whose Python-fallback backward reads the
+  forward's expanded lists. `broadcast_op_c`'s docstring now
+  states the general kernel contract instead of the Tensor-only
+  one.
+- `examples/bench_backward.py`: broadcast-mul section (C vs
+  Python A/B by toggling `tensor._C_AVAILABLE`).
+- Audit baselines in `examples/audit_tensor_churn.py` updated to
+  the Day 24 numbers; README "Performance" section updated to
+  the Day 24 numbers (including the tape ratios — see Honest
+  notes). `__version__` bumped to `0.1.0-day24`.
+- `tests/test_day24.py`: 9 new tests.
+
+### Measured results (2026-12-09, Python 3.12.3, gcc 13.3, local VM)
+- **Audit** (`audit_tensor_churn.py`): **50,958**
+  constructions/epoch (was 54,576, **-3,618, -6.6%**), detach
+  51, `_flatten` 504, graph nodes 39,498 — unchanged.
+  After slices 1–2 alone it was 52,566 (-2,010, exactly the
+  softmax + gather_rows backward sites, both gone from the
+  table); the broadcast mul kernel removed a further 1,608 —
+  the row-reduce `Tensor(...)` constructions its Python path
+  built (`direct:Tensor._reduce_grad` fell 8,844 -> 7,236).
+  The top remaining backward construction site is
+  `bw:Tensor.log` / `bw:Tensor.exp` / `bw:Tensor.cat` (402
+  each); `layer_norm._bw` builds its grad the same list-comp
+  way but is not labelled as a separate site in the audit.
+- **Mul sites** (`profile_backward.py`, one epoch): broadcast
+  (m,n)*(n,) **1,608**, scalar 1,608, same-shape 402 — the
+  broadcast was the only mul case the C kernels did not cover,
+  and it was the whole of the backward sink (the audit's
+  op:mul 2,010 = 1,608 broadcast + 402 same-shape).
+- **C broadcast mul grads** (`bench_backward.py`,
+  forward+backward per call, same-process A/B): (8,16) **1.70x**,
+  (8,64) **2.07x**, (8,384) **2.10x** vs the Python list comps
+  + row reduction. Modest per call — the forward list comp and
+  the Tensor construction remain — but it removes the whole
+  backward sink (see below).
+- **Re-profile, tiny-LM epoch** (`profile_backward.py`):
+  forward 1.51s (48.3%), `loss.backward()` **0.72s (23.1%)**,
+  clip+step 0.89s, full epoch **3.13s** (Day 23: 2.36s).
+  `profile_forward.py`: forward 1.45s (46.7%), backward
+  **0.75s (24.1%)**, clip+step 0.91s, full epoch **3.10s**
+  (Day 23: 2.36s). `profile_train_step.py`: forward 1.15s
+  (38.7%), backward+clip+step 1.82s (61.3%), full epoch
+  **2.97s** (Day 23: 2.46s). Backward's share fell 30.3% ->
+  24.1%; the mul `_bw` fell out of the backward top 18
+  entirely (was 0.229s cumulative over 2,010 calls). The new
+  top sink is `narrow._bw2` — **0.214s cumulative over 6,432
+  calls** (the scatter loops remain) — then `softmax._bw`
+  0.200s (the Jacobian loops; only the construction went).
+  Forward's top own-time sink is now `layer_norm` — **0.400s
+  own over 1,608 calls** (the Python mean/var loops).
+- **Tape-block profile** (`profile_tape_block.py`, 30 steps):
+  **3.36 ms/step** (Day 23: 3.98, this morning before slice
+  4: 5.51); leaves 0.17 ms (4.9%), forward **1.44 ms/step
+  (42.9%**, was 3.50 / 63.6%), backward **1.45 ms/step
+  (43.0%)**, step 0.31 ms. Backward is now the bigger phase.
+  Per-op forward: add 0.170 -> **0.024 ms (7.1x)**, mul 0.176
+  -> **0.024 ms (7.3x)**. The biggest remaining Python
+  forward branch is the fused GELU forward (0.204 ms) and
+  the biggest backward branch is still tanh (0.143 ms).
+- **Tape vs Tensor, 1-block TinyGPT**
+  (`bench_tape_transformer.py`, 3 runs): Tensor 3.10–3.20
+  ms/step, tape 3.23–3.26 ms/step — ratios **1.02x, 1.04x,
+  1.05x** (Day 23: 1.39–1.64x). First loss 10.3822 and final
+  loss 0.1136 identical on both engines, gap 0.0000.
+  **MLP benches** (`bench_tape_vs_tensor.py`): shallow
+  **1.21x** (tape 0.29 vs Tensor 0.24 ms/step; Day 23:
+  1.28–1.35x), deep **1.22–1.29x** (tape 0.84 vs Tensor
+  0.66–0.69 ms/step; Day 23: 0.97–1.29x). Both 0.3624 ->
+  0.0000 / 1.4102 -> 0.0001, gap 0.0000. **The tape is ~at
+  parity on the transformer now, still slower on both MLPs.**
+
+### Test results (2026-12-09, Python 3.12.3, local VM)
+- `python3 tests/test_day24.py` — **9/9 PASS**:
+  `test_softmax_backward_uses_from_raw`,
+  `test_softmax_grads_parity_and_gradcheck`,
+  `test_gather_rows_backward_uses_from_raw`,
+  `test_gather_rows_grads_parity_and_gradcheck`,
+  `test_c_mul_grads_broadcast_matches`,
+  `test_mul_broadcast_backward_uses_c_kernel`,
+  `test_mul_broadcast_grads_parity_and_gradcheck`,
+  `test_tape_elementwise_forward_uses_c`,
+  `test_tape_elementwise_forward_parity_and_gradcheck`
+- Full suite: **194/194 PASS** (Day 1: 7, Day 2: 7, Day 4: 7,
+  Day 5: 4, Day 6: 7, Day 7: 7, Day 8: 11, Day 9: 8, Day 10: 8,
+  Day 11: 4, Day 12: 9, Day 13: 3, Day 14: 6, Day 15: 12,
+  Day 16: 13, Day 17: 11, Day 18: 7, Day 19: 8, Day 20: 7,
+  Day 21: 12, Day 22: 6, Day 23: 13, Day 24: 9, DarkCore: 8)
+- `python3 examples/train_mlp.py` — **loss 0.3624 -> 0.0000** (unchanged)
+- `python3 examples/tiny_gpt.py` — **loss 11.2851 -> 0.0001** (unchanged)
+- `python3 examples/generate_text.py` — **greedy reproduces the
+  sentence** (unchanged)
+- `python3 examples/train_tiny_lm.py` — **trains, checkpoints,
+  reloads, generates** (unchanged behaviour; greedy still
+  drifts to "the model predict predict predict..." as on Day 20
+  — the 8-token-window model, not a regression)
+- `python3 examples/bench_backward.py` — **broadcast mul
+  1.70–2.10x** (see above)
+- `python3 examples/bench_tape_transformer.py` — **tape
+  1.02–1.05x on the 1-block TinyGPT, gap 0.0000** (see above)
+- `python3 examples/bench_tape_vs_tensor.py` — **shallow 1.21x,
+  deep 1.22–1.29x** (see above)
+- `python3 examples/profile_tape_block.py` — **3.36 ms/step;
+  forward 42.9%, backward 43.0%; add/mul forward ~7x** (see above)
+- `python3 examples/profile_forward.py` — **epoch 3.10s,
+  forward 46.7%, backward 24.1%** (was 2.36s / 42.4% / 30.3%)
+- `python3 examples/profile_backward.py` — **epoch 3.13s,
+  backward 23.1%** (was 2.36s / 29.9%)
+- `python3 examples/profile_train_step.py` — **epoch 2.97s**
+  (was 2.46s)
+- `python3 examples/audit_tensor_churn.py` — **50,958
+  constructions** (was 54,576), detach 51 (unchanged)
+
+### Honest notes
+- The epoch is slower in absolute terms than Day 23 (3.10s vs
+  2.36s) while the VM is slower today across every bench — the
+  split is the controlled comparison (backward 30.3% ->
+  24.1%), and it moved the right way. Forward's share rose
+  (42.4% -> 46.7%) because backward fell faster, not because
+  forward got slower — the forward absolute grew with the VM,
+  the backward absolute barely did (0.70s -> 0.75s).
+- The transformer ratio improved from 1.39–1.64x to 1.02–1.05x
+  on the C tape elementwise forward, but the Tensor engine's
+  absolute step time also moved (2.42 -> 3.10–3.20 ms/step) on
+  the slower VM — the ratio is the comparison, and it is three
+  runs, not one. The tape is at parity on the transformer, not
+  ahead of it: 1.02x is still slower, and the MLPs (1.21x,
+  1.22–1.29x) did not move outside their Day 23 ranges — the
+  elementwise forward is a transformer-block win (7 adds + 2
+  muls per block step), not a general tape win.
+- The audit number moved twice during the day (52,566 after
+  slices 1–2, 50,958 at the end) and both are recorded: the
+  extra 1,608 is the row-reduce `Tensor(...)` constructions
+  the broadcast mul kernel removed — the kernel returns the
+  (n,) grad directly, so `_reduce_grad` is the free
+  same-shape pass-through on both sides instead of building
+  a reduced Tensor. The README carries the final number with
+  the split-out attribution.
+- The tape-block step (3.36 ms/step) is below both Day 23's
+  3.98 and this morning's 5.51 — the 5.51 was the slow-VM
+  baseline for the same day, so the honest per-op claim is
+  the isolated add/mul forward (~7x each), not the step
+  ratio. The forward phase (3.50 -> 1.44 ms/step) is the
+  step-level number, measured by the same script before and
+  after slice 4 on the same day.
+
+### Bugs fixed during Day 24
+1. Test bug: `test_gather_rows_grads_parity_and_gradcheck`
+   gathered rows [0, 2] from a (2, 3) reshape (only 2 rows) —
+   IndexError. Fixed to [1, 0, 1] (still exercises a repeated
+   row).
+2. Test bug: my first `mul_grads_broadcast` hand case gave `b`
+   one element for cols=3 — the kernel needs `cols` elements.
+   Fixed the case (b = [5, 5, 5], gb = [2, 3, 4]).
+3. Test bug (caught before running): the tape spy test's
+   hand-computed `b.grad` was [3.0, 5.0] — it missed the -2
+   per column from the `- b` term. The code was right; the
+   expectation is now [1.0, 3.0] with the arithmetic shown.
+4. C bug (caught by reading the Python reduce loop before
+   testing): the first `mul_grads_broadcast` draft rounded
+   grad_b to float32 after every row. The Python path sums
+   Python floats and converts once, so the kernel now
+   accumulates grad_b in double per column and stores once
+   at the end — the same rounding as the Python loop and as
+   `reduce_rows_c`.
