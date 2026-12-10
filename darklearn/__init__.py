@@ -3,7 +3,7 @@
 No external dependencies. Tensor + autograd + nn + optim + data, plus
 DarkCore (darkcore.py): our own tiled/fused/tape engine with an
 optional C core (built by scripts/build_c.py, never required).
-Day 3: 0.1.0-day3. Day 4: 0.1.0-day4. Day 5: 0.1.0-day5. Day 6: 0.1.0-day6. Day 7: 0.1.0-day7. Day 8: 0.1.0-day8. Day 9: 0.1.0-day9. Day 10: 0.1.0-day10. Day 11: 0.1.0-day11. Day 12: 0.1.0-day12. Day 13: 0.1.0-day13. Day 14: 0.1.0-day14. Day 15: 0.1.0-day15. Day 16: 0.1.0-day16. Day 17: 0.1.0-day17. Day 18: 0.1.0-day18. Day 19: 0.1.0-day19. Day 20: 0.1.0-day20. Day 21: 0.1.0-day21. Day 22: 0.1.0-day22. Day 23: 0.1.0-day23. See docs/ROADMAP.md for the 6–7 month plan.
+Day 3: 0.1.0-day3. Day 4: 0.1.0-day4. Day 5: 0.1.0-day5. Day 6: 0.1.0-day6. Day 7: 0.1.0-day7. Day 8: 0.1.0-day8. Day 9: 0.1.0-day9. Day 10: 0.1.0-day10. Day 11: 0.1.0-day11. Day 12: 0.1.0-day12. Day 13: 0.1.0-day13. Day 14: 0.1.0-day14. Day 15: 0.1.0-day15. Day 16: 0.1.0-day16. Day 17: 0.1.0-day17. Day 18: 0.1.0-day18. Day 19: 0.1.0-day19. Day 20: 0.1.0-day20. Day 21: 0.1.0-day21. Day 22: 0.1.0-day22. Day 23: 0.1.0-day23. Day 24: 0.1.0-day24. Day 25: 0.1.0-day25. See docs/ROADMAP.md for the 6–7 month plan.
 """
 
 from .tensor import Tensor
@@ -30,11 +30,13 @@ from .darkcore import (Tape, CoreTensor, BufferPool, matmul_tiled,
                        mul_grads_broadcast_c, accum_into_c,
                        reduce_rows_c, gelu_grads_c,
                        broadcast_op_c, gelu_fwd_c, scalar_grad_c,
+                       layer_norm_fwd_c, softmax_grads_c,
+                       narrow_grad_c, tanh_fwd_c,
                        fused_linear_relu,
                        fused_sgd_step, fused_sgd_step_py,
                        fused_sgd_step_c, C_AVAILABLE, c_available)
 
-__version__ = "0.1.0-day24"
+__version__ = "0.1.0-day25"
 
 __all__ = [
     "__version__",
@@ -53,7 +55,7 @@ __all__ = [
     "state_dict", "load_state_dict", "tokenizer_state",
     "load_tokenizer_state", "save_checkpoint", "load_checkpoint",
     "Tape", "CoreTensor", "BufferPool", "matmul_tiled", "matmul_rows",
-    "matmul", "matmul_t_c", "matmul_fwd_c", "matmul_grads_c", "matmul_t_grads_c", "mul_grads_c", "mul_grads_broadcast_c", "accum_into_c", "reduce_rows_c", "gelu_grads_c", "gelu_fwd_c", "broadcast_op_c", "scalar_grad_c", "fused_linear_relu", "fused_sgd_step", "fused_sgd_step_py",
+    "matmul", "matmul_t_c", "matmul_fwd_c", "matmul_grads_c", "matmul_t_grads_c", "mul_grads_c", "mul_grads_broadcast_c", "accum_into_c", "reduce_rows_c", "gelu_grads_c", "gelu_fwd_c", "broadcast_op_c", "scalar_grad_c", "layer_norm_fwd_c", "softmax_grads_c", "narrow_grad_c", "tanh_fwd_c", "fused_linear_relu", "fused_sgd_step", "fused_sgd_step_py",
     "fused_sgd_step_c",
     "C_AVAILABLE", "c_available",
 ]
