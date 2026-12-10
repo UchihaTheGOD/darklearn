@@ -3310,3 +3310,306 @@ C GELU grads, forward profile)
    accumulates grad_b in double per column and stores once
    at the end — the same rounding as the Python loop and as
    `reduce_rows_c`.
+
+## Day 25 — 2026-12-10 — v0.1.0-day25 (Month 6 — C layer_norm forward, C softmax grads, C narrow scatter, C tape tanh / GELU forward, bit-identity fixes)
+
+### Built
+- C `layer_norm` forward (`darklearn/_darkcore.c` +
+  `darklearn/darkcore.py`): new `layer_norm_fwd(x, rows, cols,
+  eps)` kernel returning (out, x_hat, inv_std) bytes;
+  `layer_norm_fwd_c` wrapper + export.
+  `Tensor.layer_norm` forward uses it when `_C_AVAILABLE`;
+  the backward is unchanged (it reads the saved x_hat /
+  inv_std). The 1-d case is rows=1. Forward bit-identical to
+  the Python loops; grads bit-identical too (after the fix
+  below — the saved values are float32 in both paths).
+- C softmax grads (`darklearn/_darkcore.c` +
+  `darklearn/darkcore.py`): new `softmax_grads(g, s, rows,
+  cols, dim)` kernel; `softmax_grads_c` wrapper + export.
+  `Tensor.softmax._bw` uses it (dim 1 row-wise, 0
+  column-wise; 1-d is rows=1, cols=numel, dim=1). Grads
+  bit-identical on both dims (after the fix below).
+- C narrow scatter (`darklearn/_darkcore.c` +
+  `darklearn/darkcore.py`): new `narrow_grad(g, rows, cols,
+  dim, start, length)` kernel; `narrow_grad_c` wrapper +
+  export. `Tensor.narrow._bw1` / `_bw2` use it (1-d is
+  rows=1, cols=numel, dim=1). A plain copy, so grads are
+  bit-identical to the Python scatter.
+- C tape tanh forward + C tape GELU forward
+  (`darklearn/_darkcore.c` + `darklearn/darkcore.py`): new
+  `tanh_fwd(x, n)` kernel; `tanh_fwd_c` wrapper + export.
+  `CoreTensor.tanh()` forward uses it; `CoreTensor.gelu()`
+  forward reuses the Day 23 `gelu_fwd_c` kernel (the same
+  kernel `Tensor.gelu` uses). Both backwards unchanged.
+  Values and grads bit-identical to the Python paths.
+- Bit-identity fixes (found by the probe, see Honest notes):
+  the saved `layer_norm` x_hat / inv_std are now float32 in
+  BOTH paths (the Python path kept them as doubles); the
+  `mul_grads_broadcast` kernel now rounds each grad_b product
+  to float32 before the double sum (matching the Python path,
+  which rounds the products when it stores them in an
+  `array('f')` and only then sums them in `_reduce_grad`);
+  `Tensor.softmax._bw`'s dot and `Tensor.layer_norm`'s
+  mean/var now use plain `+=` loops, not `sum()` — CPython
+  3.12's `sum()` is Neumaier-compensated and differs from a
+  naive add by 1 ulp (see Bugs fixed, items 4–6).
+- `examples/bench_backward.py`: `_time_layer_norm` (forward
+  only), `_time_softmax` (forward+backward), `_time_narrow`
+  (forward+backward) helpers + sections.
+- README "Performance" section updated to the Day 25 numbers
+  (epoch paragraph, four new kernel bullets, tape-ratios
+  paragraph — the pre-fix numbers in it were corrected to
+  the final numbers after the fixes below, and the two
+  rounding claims that turned out wrong were corrected too).
+  `__version__` bumped to `0.1.0-day25`; the four new
+  wrappers added to the imports and `__all__` in
+  `darklearn/__init__.py`.
+- `tests/test_day25.py`: 13 new tests (9 for the four slices
+  + 4 bit-identity pins — see Test results).
+
+### Measured results (2026-12-10, Python 3.12.3, gcc 13.3, local VM)
+- **C layer_norm forward** (`bench_backward.py`, forward
+  only, same-process A/B): (8,16) **6.10x**, (8,64)
+  **17.62x**, (8,384) **55.40x** vs the Python loops. The
+  (8,384) C time bounces 0.020–0.071 ms across runs while
+  the Python side is steady at ~1.1–1.5 ms, so that ratio is
+  **18–55x depending on the run** — the kernel is near the
+  timer floor at that size; report the range, not one
+  number. (An earlier isolated run gave 8.21x / 25.31x /
+  20.60x.)
+- **C softmax grads** (`bench_backward.py`, forward+backward
+  per call): (8,16) **1.46x**, (8,64) **1.61x**, (8,384)
+  **1.73x** — the forward's Python loops dominate the op, so
+  the backward-only win is bigger than the op ratio.
+- **C narrow scatter** (`bench_backward.py`, forward+backward
+  per call): (8,16) **1.29x**, (8,64) **1.61x**, (8,384)
+  **1.85x** — modest, because the forward list comp and the
+  Tensor construction remain. In the profiler `narrow._bw2`
+  fell 0.214s -> **0.034s** cumulative over 6,432 calls.
+- **Re-profile, tiny-LM epoch** (`profile_forward.py`):
+  forward **0.90s (44.8%)**, `loss.backward()` **0.46s
+  (23.2%)**, clip+step 0.64s, full epoch **2.00s** (Day 24:
+  3.10s — but the VM was slow on Day 24, so the shares are
+  the controlled comparison: forward 46.7% -> 44.8%,
+  backward 24.1% -> 23.2%).
+  `profile_backward.py`: forward 0.95s (45.6%), backward
+  0.47s (22.6%), clip+step 0.66s, full epoch **2.08s** (Day
+  24: 3.13s). `profile_train_step.py`: forward 0.89s
+  (38.1%), backward+clip+step 1.44s (61.9%), full epoch
+  **2.33s** (Day 24: 2.97s). `layer_norm` is gone from the
+  forward top 18 (was 0.400s own); the new top backward sink
+  is `layer_norm._bw` — **0.165s cumulative over 1,608
+  calls** (the Python mean_dy / mean_dy_xh loops) — then
+  `matmul_t._bw` 0.129s / 6,030, `__add__._bw` 0.091s /
+  11,607, `__getitem__._bw2` 0.062s / 804, `__sub__` scalar
+  `_bw` 0.052s / 804, `__matmul__._bw` 0.036s / 3,216,
+  `narrow._bw2` 0.034s / 6,432, `exp._bw` 0.029s / 402.
+  `softmax._bw` is gone from the backward top 18 entirely.
+  Forward filtered view: `narrow` 0.331s cumulative / 6,432
+  calls; `softmax` forward 0.165s cumulative (0.078s own) /
+  1,608 calls; `matmul_t` 0.160s cumulative.
+- **Audit** (`audit_tensor_churn.py`): **50,958**
+  constructions (unchanged — the four slices changed loop
+  costs, not construction counts), detach 51, `_flatten`
+  504, graph nodes 39,498. `BASELINE_INIT` left unchanged.
+- **_reduce_grad reconciliation**
+  (`profile_reduce_grad.py`): same-shape **18,792** calls,
+  row-reduce **6,834**, scalar-sum **402**, total **26,028**
+  — 3,216 fewer than Day 21's 29,244 (20,400 same-shape +
+  8,442 row-reduce + 402 scalar). The fused GELU (Day 23)
+  removed 3,216 same-shape calls (the composed GELU's add +
+  mul, 2 grads each x 804 calls); the broadcast mul kernel
+  (Day 24) moved 1,608 grad_b reductions from row-reduce to
+  the same-shape pass-through. Net: same-shape 20,400 ->
+  18,792, row-reduce 8,442 -> 6,834. (Day 24's own profile
+  run showing 8,442 row-reduce calls was measured before its
+  slice 3 landed that day — mid-day ordering; Day 24's own
+  audit already showed 7,236 constructions for that site =
+  6,834 + 402. Today's profile and audit agree.) Day 25
+  changed no `_reduce_grad` counts.
+- **Tape-block profile** (`profile_tape_block.py`, 30 steps):
+  **2.51 ms/step** (Day 24: 3.36); leaves 0.16 ms, forward
+  **0.99 ms/step** (was 1.44), backward **1.13 ms/step**
+  (was 1.45), step 0.24 ms/step. Fused GELU in isolation:
+  forward **0.026 ms** (was 0.217 on Day 23), backward
+  0.037 ms, fused/composed **0.14x** (was 0.24x). Per-op
+  table (fwd / bwd ms): tanh 0.027 / **0.108** (still the
+  biggest backward branch, 4.3% of the step); layernorm
+  0.074 / 0.046; gelu 0.026 / 0.037; mul 0.022 / 0.035; add
+  0.022 / 0.034; gather 0.027 / 0.033; transpose 0.026 /
+  0.026; softmax 0.041 / 0.022; matmul 0.013 / 0.017.
+- **Tape vs Tensor** (`bench_tape_transformer.py` /
+  `bench_tape_vs_tensor.py`, 3 runs each): transformer
+  **1.18–1.34x** (Day 24: 1.02–1.05x — the tape is slower
+  again; the Tensor engine gained more today because its
+  layer_norm forward, softmax grads and narrow scatter are
+  all in the transformer's hot path); shallow MLP
+  **0.99–1.13x**; deep MLP **1.19–1.20x**. First loss
+  10.3822 -> final 0.1136 identical on both engines, gap
+  0.0000, all three graphs.
+- `bench_darkcore.py`: rows ~4.98x, C ~700x vs naive at
+  n=128. `bench_dataloader.py`: seq 16 batch 8
+  shuffled+batch_fn 179,253 windows/s; batch 32 plain
+  300,456.
+
+### Test results (2026-12-10, Python 3.12.3, local VM)
+- `python3 tests/test_day25.py` — **13/13 PASS**:
+  `test_c_layer_norm_fwd_matches`,
+  `test_layer_norm_forward_uses_c_kernel`,
+  `test_c_softmax_grads_matches`,
+  `test_softmax_backward_uses_c_kernel`,
+  `test_c_narrow_grad_matches`,
+  `test_narrow_backward_uses_c_kernel`,
+  `test_c_tanh_fwd_matches`,
+  `test_tape_tanh_forward_uses_c`,
+  `test_tape_gelu_forward_uses_c`,
+  `test_mul_grads_broadcast_bit_identical`,
+  `test_layer_norm_c_python_bit_identical`,
+  `test_softmax_grads_bit_identical`,
+  `test_layer_norm_bit_identical_adversarial`
+- Full suite: **207/207 PASS** (194 + 13 new), no failures
+  in any test file. `python3 -m py_compile` passes on all
+  of darklearn/tests/examples/scripts.
+- `examples/train_mlp.py` — loss **0.3624 -> 0.0000**.
+  `examples/tiny_gpt.py` — loss 11.2851 -> 0.0001
+  (unchanged). `examples/generate_text.py` — greedy
+  reproduces "the model learns to predict the next token".
+  `examples/train_tiny_lm.py` — **10.1170 -> 0.4000 in 12
+  epochs, val perplexity 1.00 after restore** (see Honest
+  notes — the move is explained and the paths are now
+  bit-identical). `examples/train_tiny_lm_long.py` OK.
+  `examples/trainer_lite.py` — 0.2364 -> 0.0008.
+  `examples/train_val_split.py` OK. `examples/train_bpe.py`
+  — vocab 320. `examples/embed_sentence.py` OK.
+
+### Honest notes
+- The tape ratio flipped back (1.02–1.05x -> 1.18–1.34x)
+  because the Tensor engine gained more today: its
+  layer_norm forward, softmax grads and narrow scatter are
+  all in the transformer's hot path. The lead flips whenever
+  the other engine gets optimised most recently (the Day 19
+  lesson, still true) — the tape is slower again, not ahead.
+- The `train_tiny_lm.py` move (Days 20–24: 10.1171 ->
+  3.4891 in 8 epochs, ppl 1.23; today: 10.1170 -> 0.4000 in
+  12 epochs, ppl 1.00) is now fully explained — and fixed.
+  A probe that runs the example twice in one process (C
+  paths on, then off) first showed the C-off run exploding
+  at epoch 15 (train 7.4056) and failing the example's
+  assert, while C-on stopped at epoch 11 (train 0.4188).
+  Bisecting step by step (first differing step: 36 of 42;
+  first differing graph node, in `backward()` execution
+  order: the mask-add's grad, written by `softmax._bw`)
+  found three separate 1-ulp C-vs-Python rounding
+  differences, each fixed and pinned by an exact-equality
+  test (see Bugs fixed 4–6). After the fixes the probe
+  shows **bit-identical histories**: all 42 steps identical
+  (loss + every param grad), and the full runs agree on
+  every training line (12 epochs, best=0.0003, train
+  10.1170 -> 0.4000, ppl 1.00, val_perplexity
+  1.000250047857813) — the probe's `identical histories?`
+  still prints False only because it also compares the
+  wall-clock "trained in" line (6.3s C vs 63.3s Python; the
+  C core is ~10x faster on this example). The C-on
+  trajectory itself moved once during the fixes (11 epochs
+  / 0.4188 -> 12 epochs / 0.4000 after the mul fix) — that
+  is the same Adam + early-stopping chaos, not a bug: a 1
+  ulp change is enough to flip the stopping epoch, which is
+  why bit-identity across the toggle is the standard, not
+  "close".
+- The (8,384) layer_norm ratio (18–55x across runs) is a
+  timer-floor artefact: the C time bounces 0.020–0.071 ms
+  while Python is steady at ~1.1–1.5 ms. Report the range,
+  not a single number.
+- The audit count did not move (50,958) — the four slices
+  changed loop costs, not construction counts. The
+  `_reduce_grad` reconciliation above is the accounting for
+  the 3,216-call drop since Day 21.
+- /tmp was wiped between turns again (the probe files
+  vanished mid-day, exactly the AGENTS.md lesson); the
+  probes were recreated under `~/workspace/`
+  (`day25_probe.py`, `day25_probe4.py`, `day25_bench.txt`)
+  so they survive. They are one-off probes, not committed.
+
+### Bugs fixed during Day 25
+1. C bug (same class as Day 17's `matmul_t` bug — count the
+   `O`s against the object args): `softmax_grads` used
+   `"OOOnnl"` (3 O's, 2 objects) -> fixed to `"OOnnl"`.
+2. C bug (same class): `narrow_grad` used `"OOnnlnn"` (2
+   O's, 1 object) -> fixed to `"Onnlnn"`. Both were caught
+   by running the code, not by review; the C core was
+   rebuilt cleanly after each fix.
+3. Test bug: the constant-row `inv_std` expectation (~316)
+   needed tol=1e-3, not 1e-5, because float32 rounding at
+   that magnitude is ~3e-5.
+4. C-vs-Python rounding (probe finding 1): the C
+   `layer_norm_fwd` kernel stores the saved x_hat / inv_std
+   as float32, but the Python forward kept them as doubles
+   — a ~1e-7 difference that flipped the tiny-LM trajectory
+   (C-on 11 epochs / 0.4188 vs C-off exploding at epoch 15
+   / 7.4056). The saved values are now float32 in both
+   paths, so the op is bit-identical across the toggle
+   (pinned by `test_layer_norm_c_python_bit_identical` and
+   `test_layer_norm_bit_identical_adversarial`).
+5. C-vs-Python rounding (probe finding 2, a Day 24 claim
+   corrected): the `mul_grads_broadcast` kernel summed the
+   double grad_b products and stored once — Day 24's comment
+   said that matched the Python loop, but the Python path
+   rounds each product to float32 when it stores the product
+   list in an `array('f')` and only then sums it in
+   `_reduce_grad`, so the two differed by ~1 ulp on the
+   LayerNorm gamma grads (params 9, 11, 25 in the one-step
+   probe). The kernel now rounds each product to float32
+   before the double sum (pinned by
+   `test_mul_grads_broadcast_bit_identical`, which compares
+   against the Python path's exact computation and asserts
+   exact equality across the toggle).
+6. C-vs-Python rounding (probe finding 3, the subtlest):
+   CPython 3.12's `sum()` uses Neumaier compensated
+   summation, which differs from a naive sequential add by 1
+   ulp on some inputs — verified directly (the step-36
+   softmax row: `sum()` -0.01583155058378715 vs loop
+   -0.015831550583787154) — and the catastrophic
+   cancellation in `s*(g-dot)` (g and dot agree to ~11
+   digits on a peaked softmax row) amplifies that 1 ulp
+   into a ~6e-6 relative grad difference. The C kernels add
+   naively, so `Tensor.softmax._bw`'s dot and
+   `Tensor.layer_norm`'s mean/var now use plain `+=` loops,
+   not `sum()` — naive on every Python version (3.11's
+   `sum()` was naive, 3.12's is not), so the paths stay
+   bit-identical wherever the library runs. Pinned by
+   `test_softmax_grads_bit_identical` (the real step-36
+   rows, hardcoded) and the layer_norm adversarial test.
+   The other `sum()` calls in the engine (`Tensor.sum`,
+   `mean`, `softmax` forward, `log_softmax`,
+   `layer_norm._bw`, `clip_grad_norm_`) have no C kernel on
+   the other side, so they keep `sum()` — the mismatch only
+   matters where a C kernel must match the Python path.
+7. Test bug (mine): the mul-grads parity test used unrounded
+   double operands (the real path uses float32 operands) and
+   the wrong module alias (`tm` — the file imports it as
+   `tensor_mod`). Fixed both.
+8. Probe bug (mine): the history probe compared the
+   "trained in Xs" wall-clock line, so it reported False
+   even with identical training histories. The training
+   lines are compared separately now (every training line
+   appears twice — once per run).
+
+### Day 26 — next tasks (Month 6 — optimise, profile-guided)
+1. `layer_norm._bw` is the new top backward sink (0.165s
+   cumulative, 1,608 calls — the Python mean_dy /
+   mean_dy_xh loops): try a C layer_norm grad kernel +
+   re-profile the backward phase.
+2. `matmul_t._bw` is 0.129s cumulative over 6,030 calls
+   (the grad loops are already C — look at the per-call
+   overhead: the `_from_raw` / `_accum` around the kernel)
+   + re-profile.
+3. `softmax` forward Python loops (0.078s own, 1,608
+   calls): try a C softmax forward + re-profile the forward
+   phase.
+4. Tape: tanh backward is still the biggest Python branch
+   (0.108 ms, 4.3% of the step): try a C tanh grad kernel +
+   re-profile the tape block.
+5. Re-profile the tiny-LM epoch after 1–3 and report
+   whether forward's / backward's share moved.
+6. Write Day 26 entry in this file. Keep each slice to its
+   own small commit.
