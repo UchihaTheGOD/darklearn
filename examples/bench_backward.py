@@ -53,6 +53,25 @@ before/after numbers are comparable:
   reduction, same toggle. Day 24's mul-site profile found
   1,608 of the epoch's 2,010 muls are this broadcast, and the
   same-shape ``mul_grads`` kernel does not cover them.
+- LayerNorm forward (Day 25): the per-row mean/var loops in
+  ``Tensor.layer_norm`` vs one C ``layer_norm_fwd`` call
+  (out + saved x_hat + per-row inv_std together), A/B'd by
+  toggling ``tensor._C_AVAILABLE``. Day 24's forward profile
+  made layer_norm the forward phase's top own-time sink
+  (0.400s over 1,608 calls per tiny-LM epoch).
+- softmax backward (Day 25): the per-slice Jacobian loops in
+  ``Tensor.softmax._bw`` vs one C ``softmax_grads`` call (row-
+  or column-wise), same toggle. Day 24's backward profile made
+  ``softmax._bw`` the #2 backward sink (0.200s cumulative over
+  1,608 calls per tiny-LM epoch — only the construction went on
+  Day 24).
+- narrow backward (Day 25): the scatter loops in
+  ``Tensor.narrow._bw1`` / ``_bw2`` vs one C ``narrow_grad``
+  call (a plain copy into a zeroed buffer — bit-identical to
+  the Python scatter), same toggle. Day 24's backward profile
+  made ``narrow._bw2`` the top backward sink (0.214s cumulative
+  over 6,432 calls per tiny-LM epoch — the loops remain after
+  Day 22 moved the construction to ``_from_raw``).
 
     python3 examples/bench_backward.py
 
@@ -254,6 +273,57 @@ def _time_tensor_gelu(m, n, reps):
     for _ in range(reps):
         a.zero_grad()
         a.gelu().sum().backward()
+    return (time.perf_counter() - t0) / reps * 1000.0
+
+
+def _time_layer_norm(m, n, reps):
+    """Forward of ``a.layer_norm()`` only, ms per call.
+
+    No grads (``requires_grad=False``), so the graph nodes are
+    built but no backward runs — this isolates the forward
+    mean/var loops the Day 25 C kernel replaces. The caller
+    toggles ``tensor._C_AVAILABLE`` to A/B it in one process.
+    """
+    a = Tensor.randn((m, n), seed=0)
+    t0 = time.perf_counter()
+    for _ in range(reps):
+        a.layer_norm()
+    return (time.perf_counter() - t0) / reps * 1000.0
+
+
+def _time_softmax(m, n, reps):
+    """Forward + backward of ``a.softmax().sum()``, ms per call.
+
+    The Day 25 C path (``softmax_grads``: the Jacobian in one call)
+    vs the Python loops in ``softmax._bw``. The forward is the
+    same Python loops on both sides, so this is the op ratio, not
+    the backward-only ratio — the loss is ``softmax(a).sum()`` on
+    purpose (the sum backward has no C kernel). The caller toggles
+    ``tensor._C_AVAILABLE`` to A/B it in one process.
+    """
+    a = Tensor.randn((m, n), seed=0, requires_grad=True)
+    t0 = time.perf_counter()
+    for _ in range(reps):
+        a.zero_grad()
+        a.softmax().sum().backward()
+    return (time.perf_counter() - t0) / reps * 1000.0
+
+
+def _time_narrow(m, n, reps):
+    """Forward + backward of ``a.narrow(1, 0, n // 2).sum()``, ms per call.
+
+    The Day 25 C path (``narrow_grad``: the scatter in one call)
+    vs the Python scatter loops in ``narrow._bw2``. The forward
+    is the same list comp on both sides, so this is the op ratio,
+    not the backward-only ratio. The caller toggles
+    ``tensor._C_AVAILABLE`` to A/B it in one process.
+    """
+    a = Tensor.randn((m, n), seed=0, requires_grad=True)
+    half = n // 2
+    t0 = time.perf_counter()
+    for _ in range(reps):
+        a.zero_grad()
+        a.narrow(1, 0, half).sum().backward()
     return (time.perf_counter() - t0) / reps * 1000.0
 
 
@@ -595,6 +665,57 @@ def main():
             ms_py = _time_gelu(m, n, reps)
         finally:
             dc.C_AVAILABLE = True
+        print(f"  ({m},{n}): {ms_c:>9.3f} {ms_py:>9.3f} "
+              f"{ms_py / ms_c:>7.2f}x")
+    print("\nLayerNorm forward only (ms/call, C vs Python loops):")
+    print(f"  {'shape':>18} {'C':>9} {'Python':>9} {'speedup':>8}")
+    for (m, n), reps in [((8, 16), 200), ((8, 64), 100),
+                         ((8, 384), 50)]:
+        if not dc.C_AVAILABLE:
+            print("  C core not built — Python numbers only")
+            ms_py = _time_layer_norm(m, n, reps)
+            print(f"  ({m},{n}): {ms_py:>9.3f} (Python only)")
+            continue
+        ms_c = _time_layer_norm(m, n, reps)
+        tensor_mod._C_AVAILABLE = False  # force the Python loops
+        try:
+            ms_py = _time_layer_norm(m, n, reps)
+        finally:
+            tensor_mod._C_AVAILABLE = True
+        print(f"  ({m},{n}): {ms_c:>9.3f} {ms_py:>9.3f} "
+              f"{ms_py / ms_c:>7.2f}x")
+    print("\nsoftmax forward+backward (ms/call, C grads vs Python):")
+    print(f"  {'shape':>18} {'C':>9} {'Python':>9} {'speedup':>8}")
+    for (m, n), reps in [((8, 16), 200), ((8, 64), 100),
+                         ((8, 384), 50)]:
+        if not dc.C_AVAILABLE:
+            print("  C core not built — Python numbers only")
+            ms_py = _time_softmax(m, n, reps)
+            print(f"  ({m},{n}): {ms_py:>9.3f} (Python only)")
+            continue
+        ms_c = _time_softmax(m, n, reps)
+        tensor_mod._C_AVAILABLE = False  # force the Python loops
+        try:
+            ms_py = _time_softmax(m, n, reps)
+        finally:
+            tensor_mod._C_AVAILABLE = True
+        print(f"  ({m},{n}): {ms_c:>9.3f} {ms_py:>9.3f} "
+              f"{ms_py / ms_c:>7.2f}x")
+    print("\nnarrow forward+backward (ms/call, C scatter vs Python):")
+    print(f"  {'shape':>18} {'C':>9} {'Python':>9} {'speedup':>8}")
+    for (m, n), reps in [((8, 16), 200), ((8, 64), 100),
+                         ((8, 384), 50)]:
+        if not dc.C_AVAILABLE:
+            print("  C core not built — Python numbers only")
+            ms_py = _time_narrow(m, n, reps)
+            print(f"  ({m},{n}): {ms_py:>9.3f} (Python only)")
+            continue
+        ms_c = _time_narrow(m, n, reps)
+        tensor_mod._C_AVAILABLE = False  # force the Python loops
+        try:
+            ms_py = _time_narrow(m, n, reps)
+        finally:
+            tensor_mod._C_AVAILABLE = True
         print(f"  ({m},{n}): {ms_c:>9.3f} {ms_py:>9.3f} "
               f"{ms_py / ms_c:>7.2f}x")
     print("OK — backward benchmark complete.")

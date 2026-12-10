@@ -17,7 +17,16 @@
  * plus the GELU forward (``gelu_fwd``: out and the saved tanh(u)
  * in one call, for the fused ``Tensor.gelu`` op), plus the scalar
  * grad (``scalar_grad``: g*s or g/s in one call — the scalar
- * mul/div backward).
+ * mul/div backward), plus the LayerNorm forward (``layer_norm_fwd``:
+ * per-row mean/var normalisation in one call, returning out, the
+ * saved x_hat and the per-row inverse stds), plus the softmax grad
+ * (``softmax_grads``: the Jacobian applied to the upstream grad,
+ * per slice, row-wise or column-wise), plus the narrow grad
+ * scatter (``narrow_grad``: the upstream grad scattered into the
+ * sliced block of a zeroed buffer — a plain copy, bit-identical
+ * to the Python scatter), plus the tanh forward (``tanh_fwd``:
+ * elementwise tanh in one call, for the tape's ``tanh`` op and
+ * the GELU it is built from).
  * No external libraries, only the C stdlib and the CPython C API.
  *
  * Inputs/outputs cross the boundary as raw float32 bytes: the Python
@@ -517,14 +526,13 @@ darkcore_mul_grads(PyObject *self, PyObject *args)
  * (rows, cols), grad_a[i] = g[i] * b[i % cols]; grad_b is (cols,),
  * grad_b[j] = sum_r g[r*cols+j] * a[r*cols+j], accumulated in row
  * order — the same order as the Python reduce loop in
- * Tensor.__mul__._bw's broadcast branch via _reduce_grad, so results
- * match to float32 rounding. Day 24's mul-site profile: 1,608 of the
- * epoch's 2,010 muls are this broadcast (LayerNorm gamma), and the
- * same-shape mul_grads kernel does not cover them — their backward
- * still ran two Python list comps over expanded lists plus a row
- * reduction. Each element is computed in double and stored as
- * float32 — the same rounding as the Python list comps. Zero-size
- * inputs return empty bytes.
+ * Tensor.__mul__._bw's broadcast branch via _reduce_grad. Each
+ * product of grad_b is rounded to float32 BEFORE the sum, because
+ * the Python path stores the products in an array('f') and only
+ * then sums them; summing the double products first differs by
+ * ~1 ulp (Day 25 fix). Each element is computed in double and
+ * stored as float32 — the same rounding as the Python list comps.
+ * Zero-size inputs return empty bytes.
  */
 static PyObject *
 darkcore_mul_grads_broadcast(PyObject *self, PyObject *args)
@@ -580,13 +588,23 @@ darkcore_mul_grads_broadcast(PyObject *self, PyObject *args)
     for (Py_ssize_t i = 0; i < rows * cols; i++)
         ga[i] = (float)((double)g[i] * (double)b[i % cols]);
     /* grad_b accumulates in double, in row order per column, and
-     * is stored as float32 once at the end — the same rounding as
-     * the Python reduce loop (which sums Python floats and converts
-     * once). Rounding per row would drift from it. */
+     * is stored as float32 once at the end — but each product is
+     * rounded to float32 FIRST, because that is what the Python
+     * path does: ``__mul__._bw`` builds the product list, stores
+     * it in an ``array('f')`` (one float32 rounding per product),
+     * and only then sums it in ``_reduce_grad``. The first draft
+     * of this kernel summed the double products and stored once
+     * (Day 24's comment claimed that matched the Python loop —
+     * it does not: the products are rounded before the sum, so
+     * the two differ by ~1 ulp on the gamma grads, and that 1
+     * ulp flips the tiny-LM trajectory, the same chaos Day 20
+     * documented). Rounding each product here makes the kernel
+     * bit-identical to the Python path. */
     for (Py_ssize_t j = 0; j < cols; j++) {
         double acc = 0.0;
         for (Py_ssize_t r = 0; r < rows; r++)
-            acc += (double)g[r * cols + j] * (double)a[r * cols + j];
+            acc += (double)(float)((double)g[r * cols + j] *
+                                   (double)a[r * cols + j]);
         gb[j] = (float)acc;
     }
 
@@ -738,6 +756,312 @@ darkcore_gelu_fwd(PyObject *self, PyObject *args)
     Py_DECREF(out);
     Py_DECREF(t_out);
     return res;
+}
+
+/* --- layer_norm forward ------------------------------------------------- */
+/* layer_norm_fwd(x, rows, cols, eps) -> (out_bytes, x_hat_bytes, inv_bytes)
+ * Per-row LayerNorm for a (rows, cols) float32 input, row-major:
+ *   mean = sum_r(x) / cols, var = sum_r((x - mean)^2) / cols,
+ *   inv_std = 1 / sqrt(var + eps),
+ *   out = x_hat = (x - mean) * inv_std
+ * Returns the output, the normalised values (the same numbers, a
+ * separate buffer — backward reads them as the saved x_hat) and the
+ * per-row inverse stds. Day 24's profile made ``Tensor.layer_norm``
+ * the forward phase's top own-time sink (0.400s over 1,608 calls
+ * per tiny-LM epoch — the Python mean/var loops). Each row's mean
+ * and variance accumulate in double in element order, with plain
+ * sequential adds — the same as the explicit loops in
+ * ``Tensor.layer_norm``'s Python path, which must NOT use
+ * ``sum()``: CPython 3.12's sum() is Neumaier-compensated and
+ * differs from a naive add by 1 ulp on some inputs (Day 25 fix).
+ * Stored as float32, so results match the Python loops
+ * bit-for-bit. ``cols`` must be > 0 (a zero-length row has no
+ * mean); ``rows`` may be 0 (empty outputs). The 1-d case is rows=1,
+ * cols=numel. Backward is unchanged: it reads the saved x_hat and
+ * inv_std, so a bench toggling ``_C_AVAILABLE`` between forward
+ * and backward still works.
+ */
+static PyObject *
+darkcore_layer_norm_fwd(PyObject *self, PyObject *args)
+{
+    PyObject *x_obj;
+    Py_ssize_t rows, cols;
+    double eps;
+    if (!PyArg_ParseTuple(args, "Onnd", &x_obj, &rows, &cols, &eps))
+        return NULL;
+    if (rows < 0 || cols <= 0 || eps < 0) {
+        PyErr_SetString(PyExc_ValueError,
+                        "rows must be >= 0, cols must be > 0 and "
+                        "eps must be >= 0");
+        return NULL;
+    }
+
+    Py_buffer x_buf;
+    if (get_float_buffer(x_obj, &x_buf, "x") < 0) return NULL;
+    if (check_len(&x_buf, rows * cols, "x") < 0) {
+        PyBuffer_Release(&x_buf);
+        return NULL;
+    }
+
+    PyObject *out = PyBytes_FromStringAndSize(
+        NULL, rows * cols * (Py_ssize_t)sizeof(float));
+    PyObject *xh = PyBytes_FromStringAndSize(
+        NULL, rows * cols * (Py_ssize_t)sizeof(float));
+    PyObject *inv = PyBytes_FromStringAndSize(
+        NULL, rows * (Py_ssize_t)sizeof(float));
+    if (out == NULL || xh == NULL || inv == NULL) {
+        Py_XDECREF(out);
+        Py_XDECREF(xh);
+        Py_XDECREF(inv);
+        PyBuffer_Release(&x_buf);
+        return NULL;
+    }
+    float *x = (float *)x_buf.buf;
+    float *o = (float *)PyBytes_AS_STRING(out);
+    float *h = (float *)PyBytes_AS_STRING(xh);
+    float *iv = (float *)PyBytes_AS_STRING(inv);
+
+    for (Py_ssize_t r = 0; r < rows; r++) {
+        const float *row = x + r * cols;
+        double mean = 0.0;
+        for (Py_ssize_t c = 0; c < cols; c++)
+            mean += (double)row[c];
+        mean /= (double)cols;
+        double var = 0.0;
+        for (Py_ssize_t c = 0; c < cols; c++) {
+            double d = (double)row[c] - mean;
+            var += d * d;
+        }
+        var /= (double)cols;
+        double inv_std = 1.0 / sqrt(var + eps);
+        iv[r] = (float)inv_std;
+        for (Py_ssize_t c = 0; c < cols; c++) {
+            float v = (float)(((double)row[c] - mean) * inv_std);
+            o[r * cols + c] = v;
+            h[r * cols + c] = v;
+        }
+    }
+
+    PyBuffer_Release(&x_buf);
+    PyObject *res = PyTuple_Pack(3, out, xh, inv);
+    Py_DECREF(out);
+    Py_DECREF(xh);
+    Py_DECREF(inv);
+    return res;
+}
+
+/* --- softmax grad ------------------------------------------------------- */
+/* softmax_grads(g, s, rows, cols, dim) -> bytes
+ * The one grad a softmax backward needs, given the upstream grad G
+ * and the softmax output S (both flat row-major, rows*cols elements):
+ *   grad_i = s_i * (g_i - sum_j g_j * s_j) per slice
+ * — the softmax Jacobian applied to the upstream grad. ``dim`` is
+ * 1 for row-wise slices (each row of length cols, contiguous) or 0
+ * for column-wise slices (each column of length rows, strided by
+ * cols); the 1-d case is rows=1, cols=numel, dim=1. Day 24's
+ * profile made ``softmax._bw`` the #2 backward sink (0.200s
+ * cumulative over 1,608 calls per tiny-LM epoch — the Jacobian
+ * Python loops; only the construction went on Day 24). Each slice's
+ * dot product accumulates in double in slice order, with plain
+ * sequential adds — the same as the explicit loop in
+ * ``Tensor.softmax._bw``, which must NOT use ``sum()``: CPython
+ * 3.12's sum() is Neumaier-compensated and differs from a naive
+ * add by 1 ulp, and the cancellation in ``s*(g-dot)`` amplifies
+ * that into a ~6e-6 relative grad difference on peaked rows
+ * (Day 25 fix). Stored as float32, so results match the Python
+ * loops bit-for-bit. Zero-size inputs return empty bytes.
+ */
+static PyObject *
+darkcore_softmax_grads(PyObject *self, PyObject *args)
+{
+    PyObject *g_obj, *s_obj;
+    Py_ssize_t rows, cols;
+    long dim;
+    if (!PyArg_ParseTuple(args, "OOnnl", &g_obj, &s_obj, &rows, &cols,
+                          &dim))
+        return NULL;
+    if (rows < 0 || cols < 0) {
+        PyErr_SetString(PyExc_ValueError, "rows and cols must be >= 0");
+        return NULL;
+    }
+    if (dim < 0 || dim > 1) {
+        PyErr_SetString(PyExc_ValueError, "dim must be 0 or 1");
+        return NULL;
+    }
+
+    Py_buffer g_buf, s_buf;
+    if (get_float_buffer(g_obj, &g_buf, "g") < 0) return NULL;
+    if (get_float_buffer(s_obj, &s_buf, "s") < 0) {
+        PyBuffer_Release(&g_buf);
+        return NULL;
+    }
+    if (check_len(&g_buf, rows * cols, "g") < 0 ||
+        check_len(&s_buf, rows * cols, "s") < 0) {
+        PyBuffer_Release(&g_buf);
+        PyBuffer_Release(&s_buf);
+        return NULL;
+    }
+
+    PyObject *out = PyBytes_FromStringAndSize(
+        NULL, rows * cols * (Py_ssize_t)sizeof(float));
+    if (out == NULL) {
+        PyBuffer_Release(&g_buf);
+        PyBuffer_Release(&s_buf);
+        return NULL;
+    }
+    float *g = (float *)g_buf.buf;
+    float *s = (float *)s_buf.buf;
+    float *o = (float *)PyBytes_AS_STRING(out);
+
+    if (dim == 1) {
+        for (Py_ssize_t r = 0; r < rows; r++) {
+            const float *gr = g + r * cols;
+            const float *sr = s + r * cols;
+            double dot = 0.0;
+            for (Py_ssize_t c = 0; c < cols; c++)
+                dot += (double)gr[c] * (double)sr[c];
+            for (Py_ssize_t c = 0; c < cols; c++)
+                o[r * cols + c] = (float)((double)sr[c]
+                                          * ((double)gr[c] - dot));
+        }
+    } else {
+        for (Py_ssize_t c = 0; c < cols; c++) {
+            double dot = 0.0;
+            for (Py_ssize_t r = 0; r < rows; r++)
+                dot += (double)g[r * cols + c] * (double)s[r * cols + c];
+            for (Py_ssize_t r = 0; r < rows; r++)
+                o[r * cols + c] = (float)((double)s[r * cols + c]
+                                          * ((double)g[r * cols + c]
+                                             - dot));
+        }
+    }
+
+    PyBuffer_Release(&g_buf);
+    PyBuffer_Release(&s_buf);
+    return out;
+}
+
+/* --- narrow grad -------------------------------------------------------- */
+/* narrow_grad(g, rows, cols, dim, start, length) -> bytes
+ * The grad scatter a ``Tensor.narrow`` backward needs: a zeroed
+ * (rows, cols) float32 buffer with the upstream grad G scattered
+ * into the sliced block, zeros elsewhere. ``dim`` is 0 for a
+ * row block (rows ``start..start+length`` of G, one row per row)
+ * or 1 for a column block (columns ``start..start+length`` of
+ * each row of G); the 1-d case is rows=1, cols=numel, dim=1.
+ * Day 24's profile made ``narrow._bw2`` the backward phase's top
+ * sink (0.214s cumulative over 6,432 calls per tiny-LM epoch —
+ * the scatter loops remain after Day 22 moved the construction
+ * to ``_from_raw``). The output is zeroed with memset (the
+ * ``PyBytes_FromStringAndSize`` buffer is uninitialised) and
+ * fully overwritten inside the block. Each element is a plain
+ * float32 copy — no arithmetic, so the result is bit-identical
+ * to the Python scatter. The block must fit (start+length <=
+ * rows for dim 0, <= cols for dim 1); the caller only calls
+ * this with a block a successful forward built.
+ */
+static PyObject *
+darkcore_narrow_grad(PyObject *self, PyObject *args)
+{
+    PyObject *g_obj;
+    Py_ssize_t rows, cols, start, length;
+    long dim;
+    if (!PyArg_ParseTuple(args, "Onnlnn", &g_obj, &rows, &cols, &dim,
+                          &start, &length))
+        return NULL;
+    if (rows < 0 || cols < 0 || start < 0 || length < 0) {
+        PyErr_SetString(PyExc_ValueError,
+                        "rows, cols, start and length must be >= 0");
+        return NULL;
+    }
+    if (dim < 0 || dim > 1) {
+        PyErr_SetString(PyExc_ValueError, "dim must be 0 or 1");
+        return NULL;
+    }
+    if ((dim == 0 && start + length > rows) ||
+        (dim == 1 && start + length > cols)) {
+        PyErr_SetString(PyExc_ValueError,
+                        "narrow block does not fit the parent shape");
+        return NULL;
+    }
+
+    Py_buffer g_buf;
+    if (get_float_buffer(g_obj, &g_buf, "g") < 0) return NULL;
+    Py_ssize_t need = (dim == 0) ? length * cols : rows * length;
+    if (check_len(&g_buf, need, "g") < 0) {
+        PyBuffer_Release(&g_buf);
+        return NULL;
+    }
+
+    PyObject *out = PyBytes_FromStringAndSize(
+        NULL, rows * cols * (Py_ssize_t)sizeof(float));
+    if (out == NULL) {
+        PyBuffer_Release(&g_buf);
+        return NULL;
+    }
+    float *g = (float *)g_buf.buf;
+    float *o = (float *)PyBytes_AS_STRING(out);
+    memset(o, 0, (size_t)(rows * cols * sizeof(float)));
+
+    if (dim == 0) {
+        for (Py_ssize_t r = 0; r < length; r++)
+            for (Py_ssize_t c = 0; c < cols; c++)
+                o[(start + r) * cols + c] = g[r * cols + c];
+    } else {
+        for (Py_ssize_t r = 0; r < rows; r++)
+            for (Py_ssize_t c = 0; c < length; c++)
+                o[r * cols + start + c] = g[r * length + c];
+    }
+
+    PyBuffer_Release(&g_buf);
+    return out;
+}
+
+/* --- tanh forward ------------------------------------------------------- */
+/* tanh_fwd(x, n) -> bytes
+ * Elementwise tanh in one call: out[i] = tanh(x[i]), computed in
+ * double and stored as float32 — the same rounding as the Python
+ * ``math.tanh`` list comp in ``CoreTensor.tanh``. Day 24's tape
+ * profile made tanh the biggest remaining Python backward branch
+ * in a tape TransformerBlock step (0.143 ms in isolation) and its
+ * forward is the same Python loop — the GELU record is built from
+ * it, so the forward is what this kernel removes. Zero-size
+ * inputs return empty bytes. Needs libm (tanh); build_c.py links
+ * -lm.
+ */
+static PyObject *
+darkcore_tanh_fwd(PyObject *self, PyObject *args)
+{
+    PyObject *x_obj;
+    Py_ssize_t n;
+    if (!PyArg_ParseTuple(args, "On", &x_obj, &n))
+        return NULL;
+    if (n < 0) {
+        PyErr_SetString(PyExc_ValueError, "n must be >= 0");
+        return NULL;
+    }
+
+    Py_buffer x_buf;
+    if (get_float_buffer(x_obj, &x_buf, "x") < 0) return NULL;
+    if (check_len(&x_buf, n, "x") < 0) {
+        PyBuffer_Release(&x_buf);
+        return NULL;
+    }
+
+    PyObject *out = PyBytes_FromStringAndSize(
+        NULL, n * (Py_ssize_t)sizeof(float));
+    if (out == NULL) {
+        PyBuffer_Release(&x_buf);
+        return NULL;
+    }
+    float *x = (float *)x_buf.buf;
+    float *o = (float *)PyBytes_AS_STRING(out);
+
+    for (Py_ssize_t i = 0; i < n; i++)
+        o[i] = (float)tanh((double)x[i]);
+
+    PyBuffer_Release(&x_buf);
+    return out;
 }
 
 /* --- row reduction ------------------------------------------------------ */
@@ -1187,6 +1511,20 @@ static PyMethodDef DarkcoreMethods[] = {
      "gelu_fwd(x, n, c, a) -> (bytes, bytes): "
      "the exact-tanh GELU forward (out and the saved tanh(u) values) "
      "in one call."},
+    {"layer_norm_fwd", darkcore_layer_norm_fwd, METH_VARARGS,
+     "layer_norm_fwd(x, rows, cols, eps) -> (bytes, bytes, bytes): "
+     "per-row LayerNorm (out, x_hat, per-row inv_std) in one call."},
+    {"softmax_grads", darkcore_softmax_grads, METH_VARARGS,
+     "softmax_grads(g, s, rows, cols, dim) -> bytes: "
+     "the softmax Jacobian applied to the upstream grad, per slice "
+     "(dim 1 row-wise, dim 0 column-wise)."},
+    {"narrow_grad", darkcore_narrow_grad, METH_VARARGS,
+     "narrow_grad(g, rows, cols, dim, start, length) -> bytes: "
+     "the upstream grad scattered into the sliced block of a "
+     "zeroed (rows, cols) buffer (dim 0 row block, dim 1 "
+     "column block)."},
+    {"tanh_fwd", darkcore_tanh_fwd, METH_VARARGS,
+     "tanh_fwd(x, n) -> bytes: elementwise tanh in one call."},
     {"reduce_rows", darkcore_reduce_rows, METH_VARARGS,
      "reduce_rows(g, rows, cols) -> bytes: column sums of a "
      "(rows, cols) grad, the (m, n) -> (n,) broadcast reduction."},

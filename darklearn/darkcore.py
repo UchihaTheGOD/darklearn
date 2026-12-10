@@ -399,10 +399,16 @@ def mul_grads_broadcast_c(g, a, b, rows: int, cols: int):
     ``array('f')``: ``grad_a`` is (rows, cols),
     ``grad_a[i] = g[i] * b[i % cols]``; ``grad_b`` is (cols,),
     ``grad_b[j] = sum_r g[r*cols+j] * a[r*cols+j]`` accumulated in
-    row order. One Python->C crossing for both grads, computed in
-    double and stored as float32 — matches
-    ``Tensor.__mul__._bw``'s Python list comps + row reduction to
-    float32 rounding. Raises if C is unavailable. The caller only
+    row order. One Python->C crossing for both grads. ``grad_b``
+    rounds each product to float32 BEFORE the double sum, because
+    that is what ``Tensor.__mul__._bw``'s Python path does: it
+    stores the products in an ``array('f')`` and only then sums
+    them in ``_reduce_grad``. (Day 24's first draft summed the
+    double products and stored once — that differs by ~1 ulp on
+    the gamma grads, and the Day 25 probe showed that 1 ulp flips
+    the tiny-LM trajectory, so the kernel now matches the Python
+    rounding exactly.) ``grad_a`` is one product per element, the
+    same in both paths. Raises if C is unavailable. The caller only
     uses this kernel for the (m, n) * (n,) broadcast; the reversed
     (n,) * (m, n) orientation keeps the Python path.
     """
@@ -463,6 +469,103 @@ def gelu_fwd_c(x, n: int):
     t = array("f")
     t.frombytes(raw_t)
     return out, t
+
+
+def layer_norm_fwd_c(x, rows: int, cols: int, eps: float = 1e-5):
+    """Per-row LayerNorm forward via the C core.
+
+    ``x`` is the flat row-major input, ``rows * cols`` elements.
+    Returns ``(out, x_hat, inv_std)`` as ``array('f')``: ``out``
+    and ``x_hat`` are the same normalised values in two separate
+    buffers (backward reads the saved ``x_hat``), ``inv_std`` is
+    the per-row ``1 / sqrt(var + eps)``. One Python->C crossing,
+    each row's mean and variance accumulated in double in element
+    order and stored as float32 — matches the Python loops in
+    ``Tensor.layer_norm`` to float32 rounding. The 1-d case is
+    ``rows=1, cols=numel``. Raises if C is unavailable.
+    """
+    if not C_AVAILABLE:
+        raise RuntimeError("C core not built — run scripts/build_c.py, "
+                           "or use the pure-Python layer_norm instead")
+    raw_out, raw_xh, raw_inv = _C.layer_norm_fwd(x, rows, cols, eps)
+    out = array("f")
+    out.frombytes(raw_out)
+    x_hat = array("f")
+    x_hat.frombytes(raw_xh)
+    inv_std = array("f")
+    inv_std.frombytes(raw_inv)
+    return out, x_hat, inv_std
+
+
+def softmax_grads_c(g, s, rows: int, cols: int, dim: int):
+    """The softmax grad via the C core.
+
+    ``g`` is the upstream grad, ``s`` the softmax output — both
+    flat row-major, ``rows * cols`` elements. Returns an
+    ``array('f')``: ``grad_i = s_i * (g_i - sum_j g_j * s_j)``
+    per slice, with ``dim`` 1 for row-wise slices (each row of
+    length ``cols``) or 0 for column-wise slices (each column of
+    length ``rows``); the 1-d case is ``rows=1, cols=numel,
+    dim=1``. One Python->C crossing, each slice's dot product
+    accumulated in double in slice order and stored as float32 —
+    matches the Python loops in ``Tensor.softmax._bw`` to float32
+    rounding. Raises if C is unavailable.
+    """
+    if not C_AVAILABLE:
+        raise RuntimeError("C core not built — run scripts/build_c.py, "
+                           "or use the pure-Python softmax backward "
+                           "instead")
+    if dim not in (0, 1):
+        raise ValueError(f"softmax grad dim must be 0 or 1, got {dim}")
+    raw = _C.softmax_grads(g, s, rows, cols, dim)
+    out = array("f")
+    out.frombytes(raw)
+    return out
+
+
+def narrow_grad_c(g, rows: int, cols: int, dim: int, start: int,
+                  length: int):
+    """The narrow grad scatter via the C core.
+
+    ``g`` is the upstream grad of the narrowed output, flat
+    row-major. Returns an ``array('f')`` of ``rows * cols``: a
+    zeroed buffer with ``g`` scattered into the sliced block —
+    rows ``start..start+length`` for ``dim`` 0, columns
+    ``start..start+length`` of each row for ``dim`` 1; the 1-d
+    case is ``rows=1, cols=numel, dim=1``. One Python->C
+    crossing, plain float32 copies — bit-identical to the Python
+    scatter loops in ``Tensor.narrow._bw1`` / ``_bw2``. Raises if
+    C is unavailable, or if the block does not fit the parent
+    shape.
+    """
+    if not C_AVAILABLE:
+        raise RuntimeError("C core not built — run scripts/build_c.py, "
+                           "or use the pure-Python narrow backward "
+                           "instead")
+    if dim not in (0, 1):
+        raise ValueError(f"narrow grad dim must be 0 or 1, got {dim}")
+    raw = _C.narrow_grad(g, rows, cols, dim, start, length)
+    out = array("f")
+    out.frombytes(raw)
+    return out
+
+
+def tanh_fwd_c(x, n: int):
+    """Elementwise tanh via the C core.
+
+    ``x`` is the flat row-major input, ``n`` elements. Returns an
+    ``array('f')``: ``out[i] = tanh(x[i])``, computed in double
+    and stored as float32 — matches the Python ``math.tanh`` list
+    comp in ``CoreTensor.tanh`` to float32 rounding. One
+    Python->C crossing. Raises if C is unavailable.
+    """
+    if not C_AVAILABLE:
+        raise RuntimeError("C core not built — run scripts/build_c.py, "
+                           "or use the pure-Python tanh instead")
+    raw = _C.tanh_fwd(x, n)
+    out = array("f")
+    out.frombytes(raw)
+    return out
 
 
 def reduce_rows_c(g, rows: int, cols: int):
@@ -1414,7 +1517,14 @@ class CoreTensor:
         backward, so no extra saved state is needed. What GELU is
         built from on the tape (see ``examples/bench_tape_transformer.py``).
         """
-        out = array("f", [math.tanh(float(v)) for v in self._data])
+        # Day 25: one C call for the forward when built — the
+        # Python list comp is the tape block's biggest remaining
+        # Python forward cost after the Day 24 elementwise
+        # forward (its backward is a separate loop, unchanged).
+        if C_AVAILABLE:
+            out = tanh_fwd_c(self._data, self.numel)
+        else:
+            out = array("f", [math.tanh(float(v)) for v in self._data])
         if self._tape is None:
             return CoreTensor(out, self.shape)
         self._tape._register(self)
@@ -1434,13 +1544,21 @@ class CoreTensor:
         is the analytic derivative from the saved t and the live
         input.
         """
-        out = array("f", bytes(4 * self.numel))
-        t = array("f", bytes(4 * self.numel))
-        for i, v in enumerate(self._data):
-            x = float(v)
-            ti = math.tanh(_GELU_C * (x + _GELU_A * x * x * x))
-            t[i] = ti
-            out[i] = 0.5 * x * (1.0 + ti)
+        if C_AVAILABLE:
+            # Day 25: one C call for the forward (out + the saved
+            # tanh, same kernel Tensor.gelu uses) — the Python loop
+            # is the tape block's biggest remaining Python forward
+            # branch (0.204 ms in isolation). Backward is unchanged
+            # (it already uses gelu_grads_c since Day 22).
+            out, t = gelu_fwd_c(self._data, self.numel)
+        else:
+            out = array("f", bytes(4 * self.numel))
+            t = array("f", bytes(4 * self.numel))
+            for i, v in enumerate(self._data):
+                x = float(v)
+                ti = math.tanh(_GELU_C * (x + _GELU_A * x * x * x))
+                t[i] = ti
+                out[i] = 0.5 * x * (1.0 + ti)
         if self._tape is None:
             return CoreTensor(out, self.shape)
         self._tape._register(self)
@@ -1684,6 +1802,10 @@ __all__ = [
     "matmul_c", "matmul", "matmul_t_c", "matmul_fwd_c", "matmul_grads_c",
     "matmul_t_grads_c", "mul_grads_c", "mul_grads_broadcast_c",
     "gelu_grads_c", "gelu_fwd_c",
+    "layer_norm_fwd_c",
+    "softmax_grads_c",
+    "narrow_grad_c",
+    "tanh_fwd_c",
     "reduce_rows_c",
     "broadcast_op_c", "scalar_grad_c",
     "accum_into_c",

@@ -38,6 +38,9 @@ try:
     from .darkcore import scalar_grad_c as _scalar_grad_c
     from .darkcore import gelu_grads_c as _gelu_grads_c
     from .darkcore import gelu_fwd_c as _gelu_fwd_c
+    from .darkcore import layer_norm_fwd_c as _layer_norm_fwd_c
+    from .darkcore import softmax_grads_c as _softmax_grads_c
+    from .darkcore import narrow_grad_c as _narrow_grad_c
     from .darkcore import accum_into_c as _accum_into_c
 except Exception:  # pragma: no cover - C core missing / old build
     _C_AVAILABLE = False
@@ -52,6 +55,9 @@ except Exception:  # pragma: no cover - C core missing / old build
     _scalar_grad_c = None
     _gelu_grads_c = None
     _gelu_fwd_c = None
+    _layer_norm_fwd_c = None
+    _softmax_grads_c = None
+    _narrow_grad_c = None
     _accum_into_c = None
 
 # Exact-tanh GELU constants (Day 23): the same values as
@@ -1104,11 +1110,39 @@ class Tensor:
         def _bw():
             if out.grad is None or not self.requires_grad:
                 return
+            if _C_AVAILABLE:
+                # Day 25: one C call for the whole Jacobian — the
+                # per-slice Python loops are the #2 backward sink
+                # (0.200s cumulative over 1,608 calls per tiny-LM
+                # epoch). The kernel reads the live output values
+                # (the same s the Python path reads) and the
+                # upstream grad; its array is fresh, so _accum may
+                # take ownership of it (Day 14 rule).
+                n_rows = 1 if len(self.shape) == 1 else self.shape[0]
+                n_cols = self.numel if len(self.shape) == 1 \
+                    else self.shape[1]
+                d = 1 if len(self.shape) == 1 else dim % 2
+                g_arr = _softmax_grads_c(out.grad._data, out._data,
+                                         n_rows, n_cols, d)
+                self._accum(Tensor._from_raw(g_arr, self.shape))
+                return
             g_flat = [0.0] * self.numel
             for sl in slices:
                 s = [float(out._data[i]) for i in sl]
                 g = [float(out.grad._data[i]) for i in sl]
-                dot = sum(gi * si for gi, si in zip(g, s))
+                # Day 25 (fix): a plain loop, NOT sum(). CPython
+                # 3.12's sum() uses Neumaier compensated summation,
+                # which differs from a naive sequential add by 1 ulp
+                # on some inputs — and the catastrophic cancellation
+                # in s*(g-dot) below (g and dot agree to ~11 digits
+                # on a peaked softmax row) amplifies that 1 ulp into
+                # a ~6e-6 relative difference in the grad. The C
+                # kernel accumulates naively, so the Python path must
+                # too, to stay bit-identical to it on every Python
+                # version (3.11's sum() was naive, 3.12's is not).
+                dot = 0.0
+                for gi, si in zip(g, s):
+                    dot += gi * si
                 for i, gi, si in zip(sl, g, s):
                     g_flat[i] = si * (gi - dot)
             # Day 24: the grad array is built directly and wrapped
@@ -1137,21 +1171,70 @@ class Tensor:
             slices = [(r * cols, (r + 1) * cols) for r in range(rows)]
         else:
             raise ValueError("layer_norm only supports 1-d / 2-d tensors")
-        out_flat = [0.0] * self.numel
-        x_hat = [0.0] * self.numel
-        inv_std: list[float] = []
-        for s, e in slices:
-            n = e - s
-            mean = sum(float(self._data[i]) for i in range(s, e)) / n
-            var = sum((float(self._data[i]) - mean) ** 2
-                      for i in range(s, e)) / n
-            inv = 1.0 / math.sqrt(var + eps)
-            inv_std.append(inv)
-            for i in range(s, e):
-                x_hat[i] = (float(self._data[i]) - mean) * inv
-                out_flat[i] = x_hat[i]
-        out = self._new(out_flat, self.shape, (self,), "layer_norm",
-                        lambda: None)
+        if _C_AVAILABLE:
+            # Day 25: one C call for the whole forward — the
+            # mean/var loops are the forward phase's top sink
+            # (0.400s own over 1,608 calls per tiny-LM epoch).
+            # The kernel returns out, the saved x_hat and the
+            # per-row inv_std; x_hat and inv_std stay as
+            # array('f') (the backward slices and indexes them
+            # the same way it did the lists — see the float32
+            # note below, which is why they are arrays in both
+            # paths). Backward is unchanged and calls no C, so
+            # a bench toggling _C_AVAILABLE between forward and
+            # backward still works.
+            n_rows = 1 if len(self.shape) == 1 else self.shape[0]
+            n_cols = self.numel if len(self.shape) == 1 else self.shape[1]
+            out_arr, x_hat, inv_arr = _layer_norm_fwd_c(
+                self._data, n_rows, n_cols, eps)
+            inv_std = inv_arr
+            out = self._new(out_arr, self.shape, (self,), "layer_norm",
+                            lambda: None)
+        else:
+            out_flat = [0.0] * self.numel
+            x_hat = [0.0] * self.numel
+            inv_std: list[float] = []
+            for s, e in slices:
+                n = e - s
+                # Day 25 (fix): plain loops, NOT sum(). CPython
+                # 3.12's sum() is Neumaier-compensated and differs
+                # from a naive sequential add by 1 ulp on some
+                # inputs (e.g. [1.0, 1e-16, ...] — compensated
+                # keeps the small terms, naive drops them), and the
+                # C kernel accumulates naively; the Python path must
+                # match it bit-for-bit so the two paths train the
+                # same trajectory on every Python version.
+                mean = 0.0
+                for i in range(s, e):
+                    mean += float(self._data[i])
+                mean /= n
+                var = 0.0
+                for i in range(s, e):
+                    d = float(self._data[i]) - mean
+                    var += d * d
+                var /= n
+                inv = 1.0 / math.sqrt(var + eps)
+                inv_std.append(inv)
+                for i in range(s, e):
+                    x_hat[i] = (float(self._data[i]) - mean) * inv
+                    out_flat[i] = x_hat[i]
+            out = self._new(out_flat, self.shape, (self,), "layer_norm",
+                            lambda: None)
+        # Day 25 (fix): the saved values are float32 in BOTH paths.
+        # The C kernel stores x_hat / inv_std as float32; the Python
+        # path above keeps them as doubles — and that ~1e-7 difference
+        # flips the tiny-LM trajectory (the Day 25 probe: C-on stops
+        # at epoch 11, train 0.4188, ppl 1.00; C-off explodes at
+        # epoch 15, train 7.4056, and fails the example's assert —
+        # the same Adam + early-stopping amplification Day 20
+        # documented). Rounding the saved values to float32 in both
+        # paths makes the op bit-identical across the toggle, so a
+        # no-compiler machine trains the same trajectory as a C
+        # machine. The forward output was already bit-identical.
+        if not isinstance(x_hat, array):
+            x_hat = array("f", x_hat)
+        if not isinstance(inv_std, array):
+            inv_std = array("f", inv_std)
 
         def _bw():
             if out.grad is None or not self.requires_grad:
@@ -1336,6 +1419,18 @@ class Tensor:
 
             def _bw1():
                 if out.grad is not None and self.requires_grad:
+                    if _C_AVAILABLE:
+                        # Day 25: one C call for the scatter — the
+                        # index loops are the backward's top sink
+                        # (0.214s cumulative over 6,432 calls per
+                        # tiny-LM epoch). A plain copy, so the C
+                        # array is bit-identical to the Python
+                        # scatter; it is fresh, so _accum may take
+                        # ownership of it (Day 14 rule).
+                        g_arr = _narrow_grad_c(
+                            out.grad._data, 1, self.numel, 1, start, length)
+                        self._accum(Tensor._from_raw(g_arr, self.shape))
+                        return
                     # Day 22: the grad array is built directly and
                     # wrapped with _from_raw — the scatter list comp
                     # stays, but the Tensor.__init__ call goes (this
@@ -1374,6 +1469,13 @@ class Tensor:
 
             def _bw2():
                 if out.grad is not None and self.requires_grad:
+                    if _C_AVAILABLE:
+                        # Day 25: same C scatter as _bw1 (see above)
+                        # — one call for the row or column block.
+                        g_arr = _narrow_grad_c(
+                            out.grad._data, rows, cols, dim, start, length)
+                        self._accum(Tensor._from_raw(g_arr, self.shape))
+                        return
                     # Day 22: same _from_raw treatment as _bw1 (the
                     # 2-d scatter keeps its list-free index loops;
                     # only the Tensor.__init__ call is removed).
