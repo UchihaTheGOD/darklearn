@@ -622,6 +622,25 @@ def tanh_fwd_c(x, n: int):
     return out
 
 
+def tanh_grads_c(g, out, n: int):
+    """The tanh grad via the C core.
+
+    ``g`` is the upstream grad, ``out`` the tanh output — both
+    flat row-major, ``n`` elements. Returns an ``array('f')``:
+    ``grad = g * (1 - out^2)``, the derivative read from the live
+    output. One Python->C crossing, computed in double and stored
+    as float32 — matches the Python loop in ``Tape.backward``'s
+    OP_TANH branch bit-for-bit. Raises if C is unavailable.
+    """
+    if not C_AVAILABLE:
+        raise RuntimeError("C core not built — run scripts/build_c.py, "
+                           "or use the pure-Python tanh backward instead")
+    raw = _C.tanh_grads(g, out, n)
+    res = array("f")
+    res.frombytes(raw)
+    return res
+
+
 def reduce_rows_c(g, rows: int, cols: int):
     """Column sums of a (rows, cols) grad via the C core.
 
@@ -1258,6 +1277,19 @@ class Tape:
                 if v.requires_grad:
                     # grad = g * (1 - out^2), out read from the live
                     # output (immutable during backward).
+                    if C_AVAILABLE:
+                        # Day 26: one C call for the whole grad —
+                        # the tanh backward is the biggest remaining
+                        # Python branch in the tape block (0.108 ms
+                        # in isolation, 4.3% of the step). The C
+                        # array is fresh, so _accum copies it (same
+                        # as the matmul / GELU branches) — no pool
+                        # buffer is needed. The Python loop below
+                        # stays as the fallback.
+                        gx = tanh_grads_c(g, values[oidx]._data,
+                                          v.numel)
+                        self._accum(ins[0], gx)
+                        continue
                     s = values[oidx]._data
                     buf = pool.acquire_dirty(v.numel)
                     for i in range(v.numel):
@@ -1859,7 +1891,7 @@ __all__ = [
     "layer_norm_fwd_c", "layer_norm_grads_c",
     "softmax_grads_c", "softmax_fwd_c",
     "narrow_grad_c",
-    "tanh_fwd_c",
+    "tanh_fwd_c", "tanh_grads_c",
     "reduce_rows_c",
     "broadcast_op_c", "scalar_grad_c",
     "accum_into_c",

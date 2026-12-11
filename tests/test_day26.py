@@ -1,5 +1,5 @@
 """Day 26 tests (Month 6 — C layer_norm grads, matmul_t grads
-fused accumulation, C softmax forward).
+fused accumulation, C softmax forward, C tape tanh grads).
 
     python3 tests/test_day26.py
 
@@ -483,6 +483,10 @@ if __name__ == "__main__":
     test_softmax_forward_uses_c_kernel()
     test_softmax_fwd_bit_identical()
     test_softmax_fwd_gradcheck()
+    test_c_tanh_grads_matches()
+    test_tape_tanh_backward_uses_c_kernel()
+    test_tape_tanh_grads_bit_identical()
+    test_tape_tanh_gradcheck()
     test_matmul_t_grads_fused_bit_identical()
     test_matmul_t_grads_fused_zero_size()
     print("day26 tests OK")

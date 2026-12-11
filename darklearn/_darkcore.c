@@ -1297,6 +1297,65 @@ darkcore_tanh_fwd(PyObject *self, PyObject *args)
     return out;
 }
 
+/* --- tanh grad ---------------------------------------------------------- */
+/* tanh_grads(g, out, n) -> bytes
+ * The one grad a tanh backward needs, given the upstream grad G
+ * and the tanh output OUT (both flat row-major, n elements):
+ *   grad_i = g_i * (1 - out_i^2)
+ * — the derivative read from the live output (immutable during
+ * backward). Day 25's profile made the tape's tanh backward the
+ * biggest remaining Python branch (0.108 ms in isolation, 4.3%
+ * of a 2.51 ms tape step). Each element is computed in double
+ * and stored as float32 — the same rounding as the Python loop
+ * in ``Tape.backward``'s OP_TANH branch, so results match it
+ * bit-for-bit. Zero-size inputs return empty bytes.
+ */
+static PyObject *
+darkcore_tanh_grads(PyObject *self, PyObject *args)
+{
+    PyObject *g_obj, *out_obj;
+    Py_ssize_t n;
+    if (!PyArg_ParseTuple(args, "OOn", &g_obj, &out_obj, &n))
+        return NULL;
+    if (n < 0) {
+        PyErr_SetString(PyExc_ValueError, "n must be >= 0");
+        return NULL;
+    }
+
+    Py_buffer g_buf, out_buf;
+    if (get_float_buffer(g_obj, &g_buf, "g") < 0) return NULL;
+    if (get_float_buffer(out_obj, &out_buf, "out") < 0) {
+        PyBuffer_Release(&g_buf);
+        return NULL;
+    }
+    if (check_len(&g_buf, n, "g") < 0 ||
+        check_len(&out_buf, n, "out") < 0) {
+        PyBuffer_Release(&g_buf);
+        PyBuffer_Release(&out_buf);
+        return NULL;
+    }
+
+    PyObject *res = PyBytes_FromStringAndSize(
+        NULL, n * (Py_ssize_t)sizeof(float));
+    if (res == NULL) {
+        PyBuffer_Release(&g_buf);
+        PyBuffer_Release(&out_buf);
+        return NULL;
+    }
+    float *g = (float *)g_buf.buf;
+    float *s = (float *)out_buf.buf;
+    float *o = (float *)PyBytes_AS_STRING(res);
+
+    for (Py_ssize_t i = 0; i < n; i++) {
+        double si = (double)s[i];
+        o[i] = (float)((double)g[i] * (1.0 - si * si));
+    }
+
+    PyBuffer_Release(&g_buf);
+    PyBuffer_Release(&out_buf);
+    return res;
+}
+
 /* --- row reduction ------------------------------------------------------ */
 /* reduce_rows(g, rows, cols) -> bytes
  * Column sums of a (rows, cols) float32 grad: out[c] = sum_r g[r*cols+c].
@@ -1766,6 +1825,9 @@ static PyMethodDef DarkcoreMethods[] = {
      "column block)."},
     {"tanh_fwd", darkcore_tanh_fwd, METH_VARARGS,
      "tanh_fwd(x, n) -> bytes: elementwise tanh in one call."},
+    {"tanh_grads", darkcore_tanh_grads, METH_VARARGS,
+     "tanh_grads(g, out, n) -> bytes: "
+     "grad = g * (1 - out^2) for a tanh backward."},
     {"reduce_rows", darkcore_reduce_rows, METH_VARARGS,
      "reduce_rows(g, rows, cols) -> bytes: column sums of a "
      "(rows, cols) grad, the (m, n) -> (n,) broadcast reduction."},
