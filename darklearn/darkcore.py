@@ -352,7 +352,12 @@ def matmul_t_grads_c(g, a, b, m: int, k: int, n: int):
     ``grad_a = g @ b`` (m, k), ``grad_b = g.T @ a`` (n, k). One
     Python->C crossing per backward record, accumulated in double
     and stored as float32 — matches ``Tensor.matmul_t._bw``'s
-    Python loops to float32 rounding. Raises if C is unavailable.
+    Python loops bit-for-bit. Day 26: the two grads are accumulated
+    in one fused i, j, k2 pass over double buffers (one read of G
+    per (i, j), both operands row-sequential) instead of two
+    strided passes — the per-element summation order is unchanged,
+    so the results are bit-identical to the two-pass kernel.
+    Raises if C is unavailable.
     """
     if not C_AVAILABLE:
         raise RuntimeError("C core not built — run scripts/build_c.py, "

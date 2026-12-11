@@ -362,6 +362,11 @@ darkcore_matmul_grads(PyObject *self, PyObject *args)
  * ``matmul_t._bw``. Day 15's profile made this backward the top
  * cProfile sink (two O(m*n*k) Python grad loops per call), so this
  * is the C path for it; the Python loops stay as the fallback.
+ * Day 26: the two grads are accumulated in one fused i, j, k2 pass
+ * over double buffers (one read of G per (i, j), both operands
+ * row-sequential) instead of two strided passes — the per-element
+ * summation order is unchanged, so the results are bit-identical
+ * to the two-pass kernel.
  */
 static PyObject *
 darkcore_matmul_t_grads(PyObject *self, PyObject *args)
@@ -414,22 +419,57 @@ darkcore_matmul_t_grads(PyObject *self, PyObject *args)
     float *ga = (float *)PyBytes_AS_STRING(ga_out);
     float *gb = (float *)PyBytes_AS_STRING(gb_out);
 
+    /* Day 26: one fused pass over double accumulators instead of
+     * two strided passes. The old kernel computed grad_a with an
+     * inner loop over j that read B strided by k, and grad_b with
+     * an inner loop over i that read G strided by n — at the
+     * epoch's dominant head shape (8, 16) @ (384, 16).T that is
+     * 49k strided reads for grad_b alone. The fused pass loops
+     * i, j, k2: for fixed (i, k2) the grad_a terms arrive in j
+     * ascending order, and for fixed (j, k2) the grad_b terms
+     * arrive in i ascending order — exactly the summation order
+     * of the two old loops, so the double sums are identical
+     * term by term and the results are bit-identical to the old
+     * kernel (and to the Python loops). The accumulators are
+     * zeroed doubles, so each element starts from the same 0.0
+     * the old per-element ``double s = 0.0`` started from.
+     * Both operands are read row-sequentially now, and G is
+     * hoisted out of the inner loop. */
+    double *ga_acc = (double *)PyMem_Malloc(
+        (m * k > 0 ? m * k : 1) * sizeof(double));
+    double *gb_acc = (double *)PyMem_Malloc(
+        (n * k > 0 ? n * k : 1) * sizeof(double));
+    if (ga_acc == NULL || gb_acc == NULL) {
+        PyMem_Free(ga_acc);
+        PyMem_Free(gb_acc);
+        Py_DECREF(ga_out);
+        Py_DECREF(gb_out);
+        PyBuffer_Release(&g_buf);
+        PyBuffer_Release(&a_buf);
+        PyBuffer_Release(&b_buf);
+        return PyErr_NoMemory();
+    }
+    memset(ga_acc, 0, (size_t)(m * k * sizeof(double)));
+    memset(gb_acc, 0, (size_t)(n * k * sizeof(double)));
     for (Py_ssize_t i = 0; i < m; i++) {
-        for (Py_ssize_t k2 = 0; k2 < k; k2++) {
-            double s = 0.0;
-            for (Py_ssize_t j = 0; j < n; j++)
-                s += (double)g[i * n + j] * (double)b[j * k + k2];
-            ga[i * k + k2] = (float)s;
+        for (Py_ssize_t j = 0; j < n; j++) {
+            double gij = (double)g[i * n + j];
+            const float *brow = b + j * k;
+            const float *arow = a + i * k;
+            double *garow = ga_acc + i * k;
+            double *gbrow = gb_acc + j * k;
+            for (Py_ssize_t k2 = 0; k2 < k; k2++) {
+                garow[k2] += gij * (double)brow[k2];
+                gbrow[k2] += gij * (double)arow[k2];
+            }
         }
     }
-    for (Py_ssize_t j = 0; j < n; j++) {
-        for (Py_ssize_t k2 = 0; k2 < k; k2++) {
-            double s = 0.0;
-            for (Py_ssize_t i = 0; i < m; i++)
-                s += (double)g[i * n + j] * (double)a[i * k + k2];
-            gb[j * k + k2] = (float)s;
-        }
-    }
+    for (Py_ssize_t i = 0; i < m * k; i++)
+        ga[i] = (float)ga_acc[i];
+    for (Py_ssize_t i = 0; i < n * k; i++)
+        gb[i] = (float)gb_acc[i];
+    PyMem_Free(ga_acc);
+    PyMem_Free(gb_acc);
 
     PyBuffer_Release(&g_buf);
     PyBuffer_Release(&a_buf);

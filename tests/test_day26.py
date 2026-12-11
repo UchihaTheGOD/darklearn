@@ -1,4 +1,5 @@
-"""Day 26 tests (Month 6 — C layer_norm grads).
+"""Day 26 tests (Month 6 — C layer_norm grads, matmul_t grads
+fused accumulation).
 
     python3 tests/test_day26.py
 
@@ -165,9 +166,63 @@ def test_layer_norm_gradcheck():
     print("test_layer_norm_gradcheck OK")
 
 
+# -- matmul_t grads, fused accumulation (slice 2) --------------------------
+
+def test_matmul_t_grads_fused_bit_identical():
+    # The Day 26 fused kernel (one i, j, k2 pass over double
+    # buffers) vs the Python loops in matmul_t._bw: exact
+    # equality — the per-element summation order is unchanged
+    # (grad_a terms in j ascending, grad_b terms in i ascending),
+    # so the double sums are identical term by term. The probe
+    # that motivated the rewrite is ~/workspace/
+    # day26_probe_matmul_t.py: the kernel was 81–100% of the
+    # _bw call and the _from_raw/_accum wrapper only ~1 us, so
+    # the wrapper was not the cost — the strided reads were.
+    rng = random.Random(26)
+    for (m, k, n) in [(8, 16, 16), (8, 16, 384), (8, 64, 16),
+                      (3, 5, 7), (1, 4, 1)]:
+        a = Tensor([rng.uniform(-2, 2) for _ in range(m * k)],
+                   shape=(m, k), requires_grad=True)
+        b = Tensor([rng.uniform(-2, 2) for _ in range(n * k)],
+                   shape=(n, k), requires_grad=True)
+        out = a.matmul_t(b)
+        out.grad = Tensor([rng.uniform(-2, 2) for _ in range(m * n)],
+                          shape=(m, n))
+        out._backward()
+        g_c = (list(a.grad._data), list(b.grad._data))
+        tensor_mod._C_AVAILABLE = False
+        try:
+            a2 = Tensor(list(a._data), shape=(m, k), requires_grad=True)
+            b2 = Tensor(list(b._data), shape=(n, k), requires_grad=True)
+            out2 = a2.matmul_t(b2)
+            out2.grad = Tensor(list(out.grad._data), shape=(m, n))
+            out2._backward()
+            g_py = (list(a2.grad._data), list(b2.grad._data))
+        finally:
+            tensor_mod._C_AVAILABLE = True
+        assert g_c == g_py, f"({m},{k},{n}): C and Python grads differ"
+    print("test_matmul_t_grads_fused_bit_identical OK")
+
+
+def test_matmul_t_grads_fused_zero_size():
+    # Empty shapes return empty grads (the fused kernel's
+    # accumulator mallocs guard the zero-size case).
+    ga, gb = dc.matmul_t_grads_c(array("f", []), array("f", []),
+                                 array("f", []), 0, 4, 0)
+    assert list(ga) == [] and list(gb) == []
+    # k=0 with m, n > 0: the grad has m*n elements (all zero),
+    # the operands are empty, and both grads come back empty.
+    ga, gb = dc.matmul_t_grads_c(array("f", [0.0] * 6), array("f", []),
+                                 array("f", []), 2, 0, 3)
+    assert list(ga) == [] and list(gb) == []
+    print("test_matmul_t_grads_fused_zero_size OK")
+
+
 if __name__ == "__main__":
     test_c_layer_norm_grads_matches()
     test_layer_norm_backward_uses_c_kernel()
     test_layer_norm_grads_bit_identical()
     test_layer_norm_gradcheck()
+    test_matmul_t_grads_fused_bit_identical()
+    test_matmul_t_grads_fused_zero_size()
     print("day26 tests OK")
