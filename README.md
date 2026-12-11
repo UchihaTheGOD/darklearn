@@ -223,7 +223,26 @@ controlled ones.
   audit and the profile script agree on `_reduce_grad`
   26,028 calls: 18,792 same-shape + 6,834 row-reduce + 402
   scalar — see PROGRESS.md Day 25 for why that is 3,216
-  fewer than Day 21).
+  fewer than Day 21). **Day 26:** the epoch is **1.83s**
+  (`profile_forward.py`: forward 0.84s, backward **0.33s,
+  18.3%**, clip+step 0.65s) and **1.88s**
+  (`profile_backward.py`: forward 0.89s, backward 0.33s,
+  17.7%, clip+step 0.66s) and **2.01s**
+  (`profile_train_step.py`: forward 0.80s, backward+clip+step
+  1.21s) — forward's share 46.1% (was 44.8%), backward's
+  18.3% (was 23.2%). `layer_norm._bw` is gone from the
+  backward top 18 entirely (was 0.165s cumulative) and
+  `softmax._bw` stays gone; the new top sink is
+  `_reduce_grad` (**0.147s** cumulative over 26,028 calls),
+  then `__add__._bw` (0.132s over 11,607 calls) and
+  `matmul_t._bw` (0.083s cumulative over 6,030 calls — its
+  kernel is 0.037s own now, was 0.129s cumulative before the
+  fused grads). Forward's top sink is now `narrow` (0.376s
+  cumulative over 6,432 calls). Clip+step is 0.65s (35.7%
+  of the epoch) — the biggest remaining phase after forward,
+  and the Day 27 lead. Constructions per epoch: **50,958**
+  (unchanged — Day 26 changed loop costs, not counts;
+  `_reduce_grad` is still 26,028 calls with the same split).
 - **C row-reduction** (Day 21): one C call for the column sums a
   broadcast grad reduction needs (`reduce_rows`: out[c] =
   sum_r g[r*cols+c], double accumulation in row order).
@@ -419,7 +438,21 @@ controlled ones.
   (its layer_norm forward, softmax grads and narrow scatter
   are all in the transformer's hot path) than the tape did.
   Both engines still agree on the final loss to 0.0000 on
-  all three graphs.
+  all three graphs. **Day 26:** the C tape tanh grads closed
+  the last named branch — tanh backward is 0.108 -> **0.035
+  ms** in isolation and the tape block step is **2.26
+  ms/step** (Day 25: 2.51), forward 0.89 ms/step (39.5%),
+  backward 1.01 ms/step (45.0%); the per-op backward table
+  is now flat (layernorm 0.045 ms, gelu 0.037, tanh 0.035,
+  mul 0.034, add 0.033 — no single branch dominates). The
+  transformer ratios moved the other way again, though —
+  **1.25–1.65x** (Day 25: 1.18–1.34x), shallow MLP **1.11x**,
+  deep MLP **1.16x**: the Tensor engine gained more again
+  (its C layer_norm grads, C softmax forward and the fused
+  `matmul_t` grads are all in the transformer's hot path;
+  its step is 1.80 ms/step, was 2.42 on Day 23). Both
+  engines still agree on the final loss to 0.0000 on all
+  three graphs.
 - **C LayerNorm forward** (Day 25): one C call
   (`layer_norm_fwd`: per-row mean/var in double, returning
   out + the saved x_hat + the per-row inv_std) for
@@ -467,6 +500,62 @@ controlled ones.
   (`examples/profile_tape_block.py`): GELU forward 0.204 ->
   **0.026 ms**, tanh forward is 0.027 ms in the table; the
   tape block step fell 3.36 -> **2.51 ms/step**.
+- **C LayerNorm grads** (Day 26): one C call
+  (`layer_norm_grads`: dx = inv * (dy - mean(dy) - x_hat *
+  mean(dy * x_hat)) per row, both means in double in element
+  order) for `Tensor.layer_norm._bw`. `bench_backward.py`,
+  forward+backward per call: **3.58x** at (8,16), **5.93x**
+  at (8,64), **7.69x** at (8,384) vs the Python loops — the
+  forward is the Day 25 C kernel on both sides, so this is
+  the backward ratio. Grads are bit-identical to the Python
+  loops (Day 26: the Python path's two `sum()` calls became
+  plain loops, the same Day 25 fix as `softmax._bw` —
+  `layer_norm._bw` kept `sum()` only because it had no C
+  kernel until now; a 200k-row search found no input where
+  the two differ in the final float32 grad, because this
+  formula has no cancellation that amplifies a 1-ulp mean
+  difference the way `s*(g-dot)` does — the pin is the
+  exact C-on/C-off toggle agreement).
+- **C softmax forward** (Day 26): one C call (`softmax_fwd`:
+  max-subtracted per slice, exps held in a double scratch
+  buffer so each exp() is computed once) for
+  `Tensor.softmax`'s forward. `bench_backward.py`, forward
+  only: **4.71x** at (8,16), **8.34x** at (8,64), **11.57x**
+  at (8,384) vs the Python loops; forward+backward per call
+  **2.60x / 4.78x / 5.80x** (was 1.46–1.73x for the grads
+  alone on Day 25). Forward values are bit-identical to the
+  Python loops on both dims, including a peaked row (Day 26:
+  the Python path's `total = sum(exps)` became a plain loop,
+  the same Day 25 fix — the forward kept `sum()` only
+  because it had no C kernel until now).
+- **C tape tanh grads** (Day 26): one C call (`tanh_grads`:
+  grad = g * (1 - out^2) from the live output) for the
+  tape's `OP_TANH` backward. Grads are bit-identical to the
+  Python loop (one product per element, no accumulation
+  order to get wrong). Per-op table
+  (`examples/profile_tape_block.py`): tanh backward 0.108 ->
+  **0.035 ms**; the tape block step is **2.26 ms/step**
+  (was 2.51) and its per-op backward table is now flat —
+  layernorm 0.045 ms is the biggest branch, at 2.0% of the
+  step.
+- **Fused `matmul_t` grads** (Day 26): the `matmul_t_grads`
+  kernel used to compute the two grads in two strided passes
+  (grad_a read B strided by k; grad_b read G strided by n).
+  A probe (`~/workspace/day26_probe_matmul_t.py`) showed the
+  kernel is 81–100% of a `matmul_t._bw` call and the
+  `_from_raw` / `_accum` wrapper around it is only ~1 us —
+  the wrapper was not the cost, the strided reads were. The
+  kernel now accumulates both grads in one fused i, j, k2
+  pass over double buffers (one read of G per (i, j), both
+  operands row-sequential); the per-element summation order
+  is unchanged, so the results are bit-identical to the
+  two-pass kernel. Per call: (8,16)@(16,16) 0.0052 -> **0.0029
+  ms**, (8,16)@(384,16) 0.1133 -> **0.0394 ms** (2.9x),
+  (8,64)@(16,64) 0.0155 -> **0.0073 ms**; the full
+  `matmul_t` forward+backward in `bench_backward.py` is now
+  **22.0x / 78.2x / 94.8x** vs the Python loops, and in the
+  profiler `matmul_t._bw` fell 0.129s -> **0.083s**
+  cumulative over 6,030 calls per epoch.
 - **C elementwise-mul grads** (Day 19): one C call for both grads
   of a same-shape `a * b` backward (`mul_grads`: G * B and G * A).
   `bench_backward.py`: 1.7–1.9x per mul call vs the Python list
