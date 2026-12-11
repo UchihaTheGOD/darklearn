@@ -41,6 +41,7 @@ try:
     from .darkcore import layer_norm_fwd_c as _layer_norm_fwd_c
     from .darkcore import layer_norm_grads_c as _layer_norm_grads_c
     from .darkcore import softmax_grads_c as _softmax_grads_c
+    from .darkcore import softmax_fwd_c as _softmax_fwd_c
     from .darkcore import narrow_grad_c as _narrow_grad_c
     from .darkcore import accum_into_c as _accum_into_c
 except Exception:  # pragma: no cover - C core missing / old build
@@ -59,6 +60,7 @@ except Exception:  # pragma: no cover - C core missing / old build
     _layer_norm_fwd_c = None
     _layer_norm_grads_c = None
     _softmax_grads_c = None
+    _softmax_fwd_c = None
     _narrow_grad_c = None
     _accum_into_c = None
 
@@ -1100,13 +1102,38 @@ class Tensor:
                           for c in range(cols)]
         else:
             raise ValueError("softmax only supports 1-d / 2-d tensors")
-        out_flat = [0.0] * self.numel
-        for sl in slices:
-            m = max(float(self._data[i]) for i in sl)
-            exps = [math.exp(float(self._data[i]) - m) for i in sl]
-            total = sum(exps)
-            for i, e in zip(sl, exps):
-                out_flat[i] = e / total
+        if _C_AVAILABLE:
+            # Day 26: one C call for the whole forward — the
+            # max/exp/sum Python loops are the forward phase's
+            # next cost (0.078s own over 1,608 calls per tiny-LM
+            # epoch). The kernel returns the same float32 values
+            # the list comp below builds, so the backward (which
+            # reads the live output) works unchanged on either
+            # path, and a bench toggling _C_AVAILABLE between
+            # forward and backward still works.
+            n_rows = 1 if len(self.shape) == 1 else self.shape[0]
+            n_cols = self.numel if len(self.shape) == 1 \
+                else self.shape[1]
+            d = 1 if len(self.shape) == 1 else dim % 2
+            out_flat = _softmax_fwd_c(self._data, n_rows, n_cols, d)
+        else:
+            out_flat = [0.0] * self.numel
+            for sl in slices:
+                m = max(float(self._data[i]) for i in sl)
+                exps = [math.exp(float(self._data[i]) - m) for i in sl]
+                # Day 26: a plain loop, NOT sum(). CPython 3.12's
+                # sum() is Neumaier-compensated and differs from a
+                # naive sequential add by 1 ulp on some inputs,
+                # and the C kernel accumulates naively — the Python
+                # path must match it bit-for-bit (the same reason
+                # softmax._bw and layer_norm._bw switched on
+                # Day 25/26; the forward kept sum() only because
+                # it had no C kernel then).
+                total = 0.0
+                for e in exps:
+                    total += e
+                for i, e in zip(sl, exps):
+                    out_flat[i] = e / total
         out = self._new(out_flat, self.shape, (self,), "softmax", lambda: None)
 
         def _bw():

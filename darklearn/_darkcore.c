@@ -1071,6 +1071,109 @@ darkcore_softmax_grads(PyObject *self, PyObject *args)
     return out;
 }
 
+/* --- softmax forward ---------------------------------------------------- */
+/* softmax_fwd(x, rows, cols, dim) -> bytes
+ * The softmax forward ``Tensor.softmax`` needs, numerically stable
+ * (max-subtraction per slice): out_i = exp(x_i - m) / sum_j
+ * exp(x_j - m) per slice. ``dim`` is 1 for row-wise slices (each
+ * row of length cols, contiguous) or 0 for column-wise slices
+ * (each column of length rows, strided by cols); the 1-d case is
+ * rows=1, cols=numel, dim=1. Day 25's profile made the softmax
+ * forward the next cost after the grads went C (0.078s own over
+ * 1,608 calls per tiny-LM epoch — the Python max/exp/sum loops).
+ * Each slice's total accumulates in double in slice order, with
+ * plain sequential adds — the same as the explicit loop in
+ * ``Tensor.softmax``, which must NOT use ``sum()``: CPython 3.12's
+ * sum() is Neumaier-compensated and differs from a naive add by
+ * 1 ulp (Day 25 fix). The exps are held in a double scratch buffer
+ * (one slice at a time), so each exp() is computed once; the
+ * division is in double and the result stored as float32, so the
+ * output matches the Python loops bit-for-bit. Zero-size inputs
+ * return empty bytes.
+ */
+static PyObject *
+darkcore_softmax_fwd(PyObject *self, PyObject *args)
+{
+    PyObject *x_obj;
+    Py_ssize_t rows, cols;
+    long dim;
+    if (!PyArg_ParseTuple(args, "Onnl", &x_obj, &rows, &cols, &dim))
+        return NULL;
+    if (rows < 0 || cols < 0) {
+        PyErr_SetString(PyExc_ValueError, "rows and cols must be >= 0");
+        return NULL;
+    }
+    if (dim < 0 || dim > 1) {
+        PyErr_SetString(PyExc_ValueError, "dim must be 0 or 1");
+        return NULL;
+    }
+
+    Py_buffer x_buf;
+    if (get_float_buffer(x_obj, &x_buf, "x") < 0) return NULL;
+    if (check_len(&x_buf, rows * cols, "x") < 0) {
+        PyBuffer_Release(&x_buf);
+        return NULL;
+    }
+
+    PyObject *out = PyBytes_FromStringAndSize(
+        NULL, rows * cols * (Py_ssize_t)sizeof(float));
+    if (out == NULL) {
+        PyBuffer_Release(&x_buf);
+        return NULL;
+    }
+    /* One slice of exps at a time: the longer of a row / a column. */
+    Py_ssize_t n_slice = rows > cols ? rows : cols;
+    double *exps = (double *)PyMem_Malloc(
+        (n_slice > 0 ? n_slice : 1) * sizeof(double));
+    if (exps == NULL) {
+        Py_DECREF(out);
+        PyBuffer_Release(&x_buf);
+        return PyErr_NoMemory();
+    }
+    float *x = (float *)x_buf.buf;
+    float *o = (float *)PyBytes_AS_STRING(out);
+
+    /* Zero-size inputs return empty bytes: with rows == 0 or
+     * cols == 0 there is no slice to take a max of, so the loops
+     * below must not run (row[0] / x[c] would read out of bounds). */
+    if (rows > 0 && cols > 0) {
+    if (dim == 1) {
+        for (Py_ssize_t r = 0; r < rows; r++) {
+            const float *row = x + r * cols;
+            double m = (double)row[0];
+            for (Py_ssize_t c = 1; c < cols; c++)
+                if ((double)row[c] > m)
+                    m = (double)row[c];
+            double total = 0.0;
+            for (Py_ssize_t c = 0; c < cols; c++) {
+                exps[c] = exp((double)row[c] - m);
+                total += exps[c];
+            }
+            for (Py_ssize_t c = 0; c < cols; c++)
+                o[r * cols + c] = (float)(exps[c] / total);
+        }
+    } else {
+        for (Py_ssize_t c = 0; c < cols; c++) {
+            double m = (double)x[c];
+            for (Py_ssize_t r = 1; r < rows; r++)
+                if ((double)x[r * cols + c] > m)
+                    m = (double)x[r * cols + c];
+            double total = 0.0;
+            for (Py_ssize_t r = 0; r < rows; r++) {
+                exps[r] = exp((double)x[r * cols + c] - m);
+                total += exps[r];
+            }
+            for (Py_ssize_t r = 0; r < rows; r++)
+                o[r * cols + c] = (float)(exps[r] / total);
+        }
+    }
+    }
+
+    PyMem_Free(exps);
+    PyBuffer_Release(&x_buf);
+    return out;
+}
+
 /* --- narrow grad -------------------------------------------------------- */
 /* narrow_grad(g, rows, cols, dim, start, length) -> bytes
  * The grad scatter a ``Tensor.narrow`` backward needs: a zeroed
@@ -1651,6 +1754,10 @@ static PyMethodDef DarkcoreMethods[] = {
     {"softmax_grads", darkcore_softmax_grads, METH_VARARGS,
      "softmax_grads(g, s, rows, cols, dim) -> bytes: "
      "the softmax Jacobian applied to the upstream grad, per slice "
+     "(dim 1 row-wise, dim 0 column-wise)."},
+    {"softmax_fwd", darkcore_softmax_fwd, METH_VARARGS,
+     "softmax_fwd(x, rows, cols, dim) -> bytes: "
+     "the softmax forward, max-subtracted per slice "
      "(dim 1 row-wise, dim 0 column-wise)."},
     {"narrow_grad", darkcore_narrow_grad, METH_VARARGS,
      "narrow_grad(g, rows, cols, dim, start, length) -> bytes: "

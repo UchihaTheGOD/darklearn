@@ -310,15 +310,31 @@ def _time_layer_norm_full(m, n, reps):
     return (time.perf_counter() - t0) / reps * 1000.0
 
 
+def _time_softmax_fwd(m, n, reps):
+    """Forward of ``a.softmax()`` only, ms per call.
+
+    No grads (``requires_grad=False``), so the graph nodes are
+    built but no backward runs — this isolates the forward
+    max/exp/sum loops the Day 26 C kernel replaces. The caller
+    toggles ``tensor._C_AVAILABLE`` to A/B it in one process.
+    """
+    a = Tensor.randn((m, n), seed=0)
+    t0 = time.perf_counter()
+    for _ in range(reps):
+        a.softmax()
+    return (time.perf_counter() - t0) / reps * 1000.0
+
+
 def _time_softmax(m, n, reps):
     """Forward + backward of ``a.softmax().sum()``, ms per call.
 
     The Day 25 C path (``softmax_grads``: the Jacobian in one call)
-    vs the Python loops in ``softmax._bw``. The forward is the
-    same Python loops on both sides, so this is the op ratio, not
-    the backward-only ratio — the loss is ``softmax(a).sum()`` on
-    purpose (the sum backward has no C kernel). The caller toggles
-    ``tensor._C_AVAILABLE`` to A/B it in one process.
+    vs the Python loops in ``softmax._bw``, plus the Day 26 C
+    forward (``softmax_fwd``) vs the Python max/exp/sum loops —
+    both are C on the C side now, so this is the full-op ratio.
+    The loss is ``softmax(a).sum()`` on purpose (the sum backward
+    has no C kernel). The caller toggles ``tensor._C_AVAILABLE``
+    to A/B it in one process.
     """
     a = Tensor.randn((m, n), seed=0, requires_grad=True)
     t0 = time.perf_counter()
@@ -716,6 +732,23 @@ def main():
         tensor_mod._C_AVAILABLE = False  # force the Python loops
         try:
             ms_py = _time_layer_norm_full(m, n, reps)
+        finally:
+            tensor_mod._C_AVAILABLE = True
+        print(f"  ({m},{n}): {ms_c:>9.3f} {ms_py:>9.3f} "
+              f"{ms_py / ms_c:>7.2f}x")
+    print("\nsoftmax forward only (ms/call, C vs Python loops):")
+    print(f"  {'shape':>18} {'C':>9} {'Python':>9} {'speedup':>8}")
+    for (m, n), reps in [((8, 16), 200), ((8, 64), 100),
+                         ((8, 384), 50)]:
+        if not dc.C_AVAILABLE:
+            print("  C core not built — Python numbers only")
+            ms_py = _time_softmax_fwd(m, n, reps)
+            print(f"  ({m},{n}): {ms_py:>9.3f} (Python only)")
+            continue
+        ms_c = _time_softmax_fwd(m, n, reps)
+        tensor_mod._C_AVAILABLE = False  # force the Python loops
+        try:
+            ms_py = _time_softmax_fwd(m, n, reps)
         finally:
             tensor_mod._C_AVAILABLE = True
         print(f"  ({m},{n}): {ms_c:>9.3f} {ms_py:>9.3f} "

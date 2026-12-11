@@ -552,6 +552,31 @@ def softmax_grads_c(g, s, rows: int, cols: int, dim: int):
     return out
 
 
+def softmax_fwd_c(x, rows: int, cols: int, dim: int):
+    """The softmax forward via the C core.
+
+    ``x`` is the flat row-major input, ``rows * cols`` elements.
+    Returns an ``array('f')``: ``out_i = exp(x_i - m) /
+    sum_j exp(x_j - m)`` per slice, with ``m`` the slice max and
+    ``dim`` 1 for row-wise slices (each row of length ``cols``)
+    or 0 for column-wise slices (each column of length ``rows``);
+    the 1-d case is ``rows=1, cols=numel, dim=1``. One
+    Python->C crossing, each slice's total accumulated in double
+    in slice order and stored as float32 — matches the Python
+    loops in ``Tensor.softmax`` to float32 rounding. Raises if C
+    is unavailable.
+    """
+    if not C_AVAILABLE:
+        raise RuntimeError("C core not built — run scripts/build_c.py, "
+                           "or use the pure-Python softmax instead")
+    if dim not in (0, 1):
+        raise ValueError(f"softmax forward dim must be 0 or 1, got {dim}")
+    raw = _C.softmax_fwd(x, rows, cols, dim)
+    out = array("f")
+    out.frombytes(raw)
+    return out
+
+
 def narrow_grad_c(g, rows: int, cols: int, dim: int, start: int,
                   length: int):
     """The narrow grad scatter via the C core.
@@ -1832,7 +1857,7 @@ __all__ = [
     "matmul_t_grads_c", "mul_grads_c", "mul_grads_broadcast_c",
     "gelu_grads_c", "gelu_fwd_c",
     "layer_norm_fwd_c", "layer_norm_grads_c",
-    "softmax_grads_c",
+    "softmax_grads_c", "softmax_fwd_c",
     "narrow_grad_c",
     "tanh_fwd_c",
     "reduce_rows_c",
