@@ -39,6 +39,7 @@ try:
     from .darkcore import gelu_grads_c as _gelu_grads_c
     from .darkcore import gelu_fwd_c as _gelu_fwd_c
     from .darkcore import layer_norm_fwd_c as _layer_norm_fwd_c
+    from .darkcore import layer_norm_grads_c as _layer_norm_grads_c
     from .darkcore import softmax_grads_c as _softmax_grads_c
     from .darkcore import narrow_grad_c as _narrow_grad_c
     from .darkcore import accum_into_c as _accum_into_c
@@ -56,6 +57,7 @@ except Exception:  # pragma: no cover - C core missing / old build
     _gelu_grads_c = None
     _gelu_fwd_c = None
     _layer_norm_fwd_c = None
+    _layer_norm_grads_c = None
     _softmax_grads_c = None
     _narrow_grad_c = None
     _accum_into_c = None
@@ -1239,14 +1241,42 @@ class Tensor:
         def _bw():
             if out.grad is None or not self.requires_grad:
                 return
+            if _C_AVAILABLE:
+                # Day 26: one C call for the whole grad — the two
+                # per-row mean loops are the top backward sink
+                # (0.165s cumulative over 1,608 calls per tiny-LM
+                # epoch). The kernel reads the saved x_hat /
+                # inv_std (float32 in both paths since Day 25) and
+                # the upstream grad; its array is fresh, so _accum
+                # may take ownership of it (Day 14 rule).
+                n_rows = 1 if len(self.shape) == 1 else self.shape[0]
+                n_cols = self.numel if len(self.shape) == 1 \
+                    else self.shape[1]
+                g_arr = _layer_norm_grads_c(out.grad._data, x_hat,
+                                            inv_std, n_rows, n_cols)
+                self._accum(Tensor._from_raw(g_arr, self.shape))
+                return
             g_flat = [0.0] * self.numel
             for k, (s, e) in enumerate(slices):
                 n = e - s
                 inv = inv_std[k]
                 dy = [float(out.grad._data[i]) for i in range(s, e)]
                 xh = x_hat[s:e]
-                mean_dy = sum(dy) / n
-                mean_dy_xh = sum(d * xx for d, xx in zip(dy, xh)) / n
+                # Day 26: plain loops, NOT sum(). CPython 3.12's
+                # sum() is Neumaier-compensated and differs from a
+                # naive sequential add by 1 ulp on some inputs,
+                # and the C kernel accumulates naively — the Python
+                # path must match it bit-for-bit (the same reason
+                # softmax._bw switched on Day 25; this backward
+                # kept sum() only because it had no C kernel then).
+                mean_dy = 0.0
+                for d in dy:
+                    mean_dy += d
+                mean_dy /= n
+                mean_dy_xh = 0.0
+                for d, xx in zip(dy, xh):
+                    mean_dy_xh += d * xx
+                mean_dy_xh /= n
                 for j, i in enumerate(range(s, e)):
                     g_flat[i] = inv * (dy[j] - mean_dy - xh[j] * mean_dy_xh)
             self._accum(Tensor._from_raw(array("f", g_flat), self.shape))

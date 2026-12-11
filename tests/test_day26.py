@@ -1,0 +1,173 @@
+"""Day 26 tests (Month 6 — C layer_norm grads).
+
+    python3 tests/test_day26.py
+
+Runs with plain ``python3`` (no pytest needed), like the other
+day files.
+"""
+
+import math
+import random
+import sys
+from array import array
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from darklearn import Tensor, gradcheck
+from darklearn import darkcore as dc
+from darklearn import tensor as tensor_mod
+
+
+def _close(a, b, tol=1e-5):
+    assert len(a) == len(b), f"length {len(a)} vs {len(b)}"
+    for x, y in zip(a, b):
+        assert abs(float(x) - float(y)) <= tol, f"{x} vs {y} (tol {tol})"
+
+
+def _flat(t):
+    return [v for row in t.tolist() for v in row] if len(t.shape) == 2 \
+        else list(t.tolist())
+
+
+def _layer_norm_grad_py(g, xh, inv, rows, cols):
+    """Reference LayerNorm grad, plain loops in slice order —
+    the same arithmetic ``Tensor.layer_norm._bw``'s Python path
+    uses (and the C kernel must match bit-for-bit)."""
+    out = []
+    for r in range(rows):
+        mean_dy = 0.0
+        mean_dy_xh = 0.0
+        for c in range(cols):
+            mean_dy += g[r * cols + c]
+            mean_dy_xh += g[r * cols + c] * xh[r * cols + c]
+        mean_dy /= cols
+        mean_dy_xh /= cols
+        iv = inv[r]
+        for c in range(cols):
+            out.append(iv * (g[r * cols + c] - mean_dy
+                             - xh[r * cols + c] * mean_dy_xh))
+    return array("f", out)
+
+
+# -- C layer_norm grads (slice 1) ------------------------------------------
+
+def test_c_layer_norm_grads_matches():
+    # Hand case, then random shapes vs the plain-loop reference.
+    # The reference must use the float32-rounded inputs (the
+    # kernel reads float32 buffers): unrounded doubles differ by
+    # ~1 ulp (Day 25's test bug 7, same class).
+    g = [0.5, -1.0, 2.0, 0.25, 1.5, -0.5]
+    xh = [0.1, -0.2, 0.3, 0.4, -0.5, 0.6]
+    inv = [0.9, 1.1]
+    got = dc.layer_norm_grads_c(array("f", g), array("f", xh),
+                                array("f", inv), 2, 3)
+    want = _layer_norm_grad_py(list(array("f", g)), list(array("f", xh)),
+                               list(array("f", inv)), 2, 3)
+    assert list(got) == list(want), f"{list(got)} vs {list(want)}"
+    rng = random.Random(26)
+    for rows, cols in ((8, 16), (8, 64), (1, 7), (5, 1), (8, 384)):
+        g = [rng.uniform(-2, 2) for _ in range(rows * cols)]
+        xh = [rng.uniform(-2, 2) for _ in range(rows * cols)]
+        inv = [rng.uniform(0.5, 2.0) for _ in range(rows)]
+        got = dc.layer_norm_grads_c(array("f", g), array("f", xh),
+                                    array("f", inv), rows, cols)
+        want = _layer_norm_grad_py(list(array("f", g)),
+                                   list(array("f", xh)),
+                                   list(array("f", inv)), rows, cols)
+        assert list(got) == list(want), \
+            f"rows={rows} cols={cols}: {list(got)[:4]} vs {list(want)[:4]}"
+    print("test_c_layer_norm_grads_matches OK")
+
+
+def test_layer_norm_backward_uses_c_kernel():
+    # The layer_norm backward calls layer_norm_grads_c once per
+    # call when the C core is built; the Python path is used when
+    # it is not. Grads agree between the two paths.
+    calls = []
+    orig = tensor_mod._layer_norm_grads_c
+
+    def spy(g, xh, inv, rows, cols):
+        calls.append((rows, cols))
+        return orig(g, xh, inv, rows, cols)
+
+    tensor_mod._layer_norm_grads_c = spy
+    try:
+        a = Tensor([[1.0, 2.0, 3.0], [0.5, -1.0, 2.0]], requires_grad=True)
+        out = a.layer_norm()
+        (out * Tensor([[1.0, 2.0, 3.0], [0.5, 0.5, 0.5]])).sum().backward()
+        assert calls == [(2, 3)], f"kernel calls: {calls}"
+        grad_c = a.grad.tolist()
+    finally:
+        tensor_mod._layer_norm_grads_c = orig
+
+    tensor_mod._C_AVAILABLE = False
+    try:
+        b = Tensor([[1.0, 2.0, 3.0], [0.5, -1.0, 2.0]], requires_grad=True)
+        out2 = b.layer_norm()
+        (out2 * Tensor([[1.0, 2.0, 3.0], [0.5, 0.5, 0.5]])).sum().backward()
+        grad_py = b.grad.tolist()
+    finally:
+        tensor_mod._C_AVAILABLE = True
+    _close(_flat(Tensor(grad_c)), _flat(Tensor(grad_py)))
+    # 1-d backward uses the kernel too (rows=1).
+    calls.clear()
+    tensor_mod._layer_norm_grads_c = spy
+    try:
+        a = Tensor([1.0, 2.0, 3.0], requires_grad=True)
+        a.layer_norm().sum().backward()
+        assert calls == [(1, 3)], f"1-d kernel calls: {calls}"
+    finally:
+        tensor_mod._layer_norm_grads_c = orig
+    print("test_layer_norm_backward_uses_c_kernel OK")
+
+
+def test_layer_norm_grads_bit_identical():
+    # C-on vs C-off grads are exactly equal on random shapes —
+    # the kernel accumulates in double in the same order as the
+    # Python path's plain loops (Day 25 lesson: the Python path
+    # must not use sum()). Unlike softmax, no adversarial row is
+    # hardcoded here: a 200k-row search found no input where the
+    # compensated sum() and the naive loop differ in the final
+    # float32 grad — the LayerNorm formula has no cancellation
+    # that amplifies a 1-ulp mean difference the way s*(g-dot)
+    # does — so the pin is the exact toggle agreement, not a
+    # single row.
+    rng = random.Random(26)
+    for rows, cols in ((8, 16), (8, 64), (3, 5)):
+        x = [rng.uniform(-3, 3) for _ in range(rows * cols)]
+        g = [rng.uniform(-2, 2) for _ in range(rows * cols)]
+        a = Tensor(x, shape=(rows, cols), requires_grad=True)
+        (a.layer_norm() * Tensor(g, shape=(rows, cols))).sum().backward()
+        grad_c = list(a.grad._data)
+        tensor_mod._C_AVAILABLE = False
+        try:
+            b = Tensor(x, shape=(rows, cols), requires_grad=True)
+            (b.layer_norm() * Tensor(g, shape=(rows, cols))).sum().backward()
+            grad_py = list(b.grad._data)
+        finally:
+            tensor_mod._C_AVAILABLE = True
+        assert grad_c == grad_py, \
+            f"rows={rows} cols={cols}: C and Python grads differ"
+    print("test_layer_norm_grads_bit_identical OK")
+
+
+def test_layer_norm_gradcheck():
+    def f(x):
+        return x.layer_norm().sum()
+    assert gradcheck(f, Tensor([0.5, -1.0, 2.0, 0.25],
+                               requires_grad=True))
+    # 2-d via a (1, n) reshape (gradcheck only supports 1-d inputs).
+    def f2(x):
+        return x.reshape(1, 4).layer_norm().sum()
+    assert gradcheck(f2, Tensor([0.5, -1.0, 2.0, 0.25],
+                                requires_grad=True))
+    print("test_layer_norm_gradcheck OK")
+
+
+if __name__ == "__main__":
+    test_c_layer_norm_grads_matches()
+    test_layer_norm_backward_uses_c_kernel()
+    test_layer_norm_grads_bit_identical()
+    test_layer_norm_gradcheck()
+    print("day26 tests OK")

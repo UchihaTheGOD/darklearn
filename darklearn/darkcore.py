@@ -497,6 +497,30 @@ def layer_norm_fwd_c(x, rows: int, cols: int, eps: float = 1e-5):
     return out, x_hat, inv_std
 
 
+def layer_norm_grads_c(g, x_hat, inv_std, rows: int, cols: int):
+    """The LayerNorm grad via the C core.
+
+    ``g`` is the upstream grad, ``x_hat`` the saved normalised
+    values — both flat row-major, ``rows * cols`` elements — and
+    ``inv_std`` the per-row ``1 / sqrt(var + eps)`` (``rows``
+    elements). Returns an ``array('f')``:
+    ``dx = inv * (dy - mean(dy) - x_hat * mean(dy * x_hat))`` per
+    row — the same formula as ``Tensor.layer_norm._bw``. One
+    Python->C crossing, each row's two means accumulated in double
+    in element order and stored as float32 — matches the Python
+    loops to float32 rounding. The 1-d case is ``rows=1,
+    cols=numel``. Raises if C is unavailable.
+    """
+    if not C_AVAILABLE:
+        raise RuntimeError("C core not built — run scripts/build_c.py, "
+                           "or use the pure-Python layer_norm backward "
+                           "instead")
+    raw = _C.layer_norm_grads(g, x_hat, inv_std, rows, cols)
+    out = array("f")
+    out.frombytes(raw)
+    return out
+
+
 def softmax_grads_c(g, s, rows: int, cols: int, dim: int):
     """The softmax grad via the C core.
 
@@ -1802,7 +1826,7 @@ __all__ = [
     "matmul_c", "matmul", "matmul_t_c", "matmul_fwd_c", "matmul_grads_c",
     "matmul_t_grads_c", "mul_grads_c", "mul_grads_broadcast_c",
     "gelu_grads_c", "gelu_fwd_c",
-    "layer_norm_fwd_c",
+    "layer_norm_fwd_c", "layer_norm_grads_c",
     "softmax_grads_c",
     "narrow_grad_c",
     "tanh_fwd_c",

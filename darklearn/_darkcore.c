@@ -850,6 +850,96 @@ darkcore_layer_norm_fwd(PyObject *self, PyObject *args)
     return res;
 }
 
+/* --- LayerNorm grad ----------------------------------------------------- */
+/* layer_norm_grads(g, x_hat, inv_std, rows, cols) -> bytes
+ * The one grad a LayerNorm backward needs, given the upstream grad
+ * G, the saved normalised values X_HAT and the per-row inverse
+ * stds INV_STD (all flat row-major, rows*cols elements; inv_std
+ * has rows elements):
+ *   dx = inv * (dy - mean(dy) - x_hat * mean(dy * x_hat)) per row
+ * — the standard formula, the same one ``Tensor.layer_norm._bw``
+ * uses. Day 25's profile made ``layer_norm._bw`` the top backward
+ * sink (0.165s cumulative over 1,608 calls per tiny-LM epoch —
+ * the Python mean_dy / mean_dy_xh loops). Each row's two means
+ * accumulate in double in element order, with plain sequential
+ * adds — the same as the explicit loops in ``Tensor.layer_norm._bw``,
+ * which must NOT use ``sum()``: CPython 3.12's sum() is
+ * Neumaier-compensated and differs from a naive add by 1 ulp on
+ * some inputs (Day 25 fix). The per-element formula is computed in
+ * double and stored as float32, so results match the Python loops
+ * bit-for-bit. Zero-size inputs return empty bytes.
+ */
+static PyObject *
+darkcore_layer_norm_grads(PyObject *self, PyObject *args)
+{
+    PyObject *g_obj, *xh_obj, *inv_obj;
+    Py_ssize_t rows, cols;
+    if (!PyArg_ParseTuple(args, "OOOnn", &g_obj, &xh_obj, &inv_obj,
+                          &rows, &cols))
+        return NULL;
+    if (rows < 0 || cols <= 0) {
+        PyErr_SetString(PyExc_ValueError,
+                        "rows must be >= 0 and cols must be > 0");
+        return NULL;
+    }
+
+    Py_buffer g_buf, xh_buf, inv_buf;
+    if (get_float_buffer(g_obj, &g_buf, "g") < 0) return NULL;
+    if (get_float_buffer(xh_obj, &xh_buf, "x_hat") < 0) {
+        PyBuffer_Release(&g_buf);
+        return NULL;
+    }
+    if (get_float_buffer(inv_obj, &inv_buf, "inv_std") < 0) {
+        PyBuffer_Release(&g_buf);
+        PyBuffer_Release(&xh_buf);
+        return NULL;
+    }
+    if (check_len(&g_buf, rows * cols, "g") < 0 ||
+        check_len(&xh_buf, rows * cols, "x_hat") < 0 ||
+        check_len(&inv_buf, rows, "inv_std") < 0) {
+        PyBuffer_Release(&g_buf);
+        PyBuffer_Release(&xh_buf);
+        PyBuffer_Release(&inv_buf);
+        return NULL;
+    }
+
+    PyObject *out = PyBytes_FromStringAndSize(
+        NULL, rows * cols * (Py_ssize_t)sizeof(float));
+    if (out == NULL) {
+        PyBuffer_Release(&g_buf);
+        PyBuffer_Release(&xh_buf);
+        PyBuffer_Release(&inv_buf);
+        return NULL;
+    }
+    float *g = (float *)g_buf.buf;
+    float *xh = (float *)xh_buf.buf;
+    float *iv = (float *)inv_buf.buf;
+    float *o = (float *)PyBytes_AS_STRING(out);
+
+    for (Py_ssize_t r = 0; r < rows; r++) {
+        const float *grow = g + r * cols;
+        const float *xhrow = xh + r * cols;
+        double mean_dy = 0.0;
+        double mean_dy_xh = 0.0;
+        for (Py_ssize_t c = 0; c < cols; c++) {
+            mean_dy += (double)grow[c];
+            mean_dy_xh += (double)grow[c] * (double)xhrow[c];
+        }
+        mean_dy /= (double)cols;
+        mean_dy_xh /= (double)cols;
+        double inv = (double)iv[r];
+        for (Py_ssize_t c = 0; c < cols; c++)
+            o[r * cols + c] = (float)(inv * ((double)grow[c] - mean_dy
+                                             - (double)xhrow[c]
+                                               * mean_dy_xh));
+    }
+
+    PyBuffer_Release(&g_buf);
+    PyBuffer_Release(&xh_buf);
+    PyBuffer_Release(&inv_buf);
+    return out;
+}
+
 /* --- softmax grad ------------------------------------------------------- */
 /* softmax_grads(g, s, rows, cols, dim) -> bytes
  * The one grad a softmax backward needs, given the upstream grad G
@@ -1514,6 +1604,10 @@ static PyMethodDef DarkcoreMethods[] = {
     {"layer_norm_fwd", darkcore_layer_norm_fwd, METH_VARARGS,
      "layer_norm_fwd(x, rows, cols, eps) -> (bytes, bytes, bytes): "
      "per-row LayerNorm (out, x_hat, per-row inv_std) in one call."},
+    {"layer_norm_grads", darkcore_layer_norm_grads, METH_VARARGS,
+     "layer_norm_grads(g, x_hat, inv_std, rows, cols) -> bytes: "
+     "dx = inv * (dy - mean(dy) - x_hat * mean(dy * x_hat)) per row, "
+     "the LayerNorm backward."},
     {"softmax_grads", darkcore_softmax_grads, METH_VARARGS,
      "softmax_grads(g, s, rows, cols, dim) -> bytes: "
      "the softmax Jacobian applied to the upstream grad, per slice "
