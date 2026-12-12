@@ -1250,6 +1250,70 @@ darkcore_narrow_grad(PyObject *self, PyObject *args)
     return out;
 }
 
+/* --- narrow forward --------------------------------------------------- */
+/* narrow_fwd(x, rows, cols, dim, start, length) -> bytes
+ * The block a ``Tensor.narrow`` forward slices out: rows
+ * ``start..start+length`` for ``dim`` 0, columns
+ * ``start..start+length`` of each row for ``dim`` 1; the 1-d case
+ * is rows=1, cols=numel, dim=1. Day 26's forward profile made
+ * ``narrow`` the forward phase's top sink (0.376s cumulative over
+ * 6,432 calls per tiny-LM epoch — the list-comp copy); its
+ * backward got the C scatter on Day 25, the forward is the same
+ * plain float32 copy in the other direction, bit-identical to
+ * the Python loops. The block must fit the parent shape.
+ */
+static PyObject *
+darkcore_narrow_fwd(PyObject *self, PyObject *args)
+{
+    PyObject *x_obj;
+    Py_ssize_t rows, cols, start, length;
+    long dim;
+    if (!PyArg_ParseTuple(args, "Onnlnn", &x_obj, &rows, &cols, &dim,
+                          &start, &length))
+        return NULL;
+    if (rows < 0 || cols < 0 || start < 0 || length < 0) {
+        PyErr_SetString(PyExc_ValueError,
+                        "rows, cols, start and length must be >= 0");
+        return NULL;
+    }
+    if (dim < 0 || dim > 1) {
+        PyErr_SetString(PyExc_ValueError, "dim must be 0 or 1");
+        return NULL;
+    }
+    if ((dim == 0 && start + length > rows) ||
+        (dim == 1 && start + length > cols)) {
+        PyErr_SetString(PyExc_ValueError,
+                        "narrow block does not fit the parent shape");
+        return NULL;
+    }
+
+    Py_buffer x_buf;
+    if (get_float_buffer(x_obj, &x_buf, "x") < 0) return NULL;
+    if (check_len(&x_buf, rows * cols, "x") < 0) {
+        PyBuffer_Release(&x_buf);
+        return NULL;
+    }
+    Py_ssize_t out_n = (dim == 0) ? length * cols : rows * length;
+    PyObject *out = PyBytes_FromStringAndSize(
+        NULL, out_n * (Py_ssize_t)sizeof(float));
+    if (out == NULL) {
+        PyBuffer_Release(&x_buf);
+        return NULL;
+    }
+    const float *x = (const float *)x_buf.buf;
+    float *o = (float *)PyBytes_AS_STRING(out);
+    if (dim == 0) {
+        memcpy(o, x + start * cols,
+               (size_t)(length * cols * (Py_ssize_t)sizeof(float)));
+    } else {
+        for (Py_ssize_t r = 0; r < rows; r++)
+            memcpy(o + r * length, x + r * cols + start,
+                   (size_t)(length * (Py_ssize_t)sizeof(float)));
+    }
+    PyBuffer_Release(&x_buf);
+    return out;
+}
+
 /* --- tanh forward ------------------------------------------------------- */
 /* tanh_fwd(x, n) -> bytes
  * Elementwise tanh in one call: out[i] = tanh(x[i]), computed in
@@ -1991,6 +2055,10 @@ static PyMethodDef DarkcoreMethods[] = {
      "softmax_fwd(x, rows, cols, dim) -> bytes: "
      "the softmax forward, max-subtracted per slice "
      "(dim 1 row-wise, dim 0 column-wise)."},
+    {"narrow_fwd", darkcore_narrow_fwd, METH_VARARGS,
+     "narrow_fwd(x, rows, cols, dim, start, length) -> bytes: "
+     "the sliced block copied out (dim 0 row block, dim 1 "
+     "column block)."},
     {"narrow_grad", darkcore_narrow_grad, METH_VARARGS,
      "narrow_grad(g, rows, cols, dim, start, length) -> bytes: "
      "the upstream grad scattered into the sliced block of a "

@@ -18,6 +18,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from darklearn import Adam, AdamW, Tensor, clip_grad_norm_
 from darklearn import darkcore as dc
 from darklearn import optim as optim_mod
+from darklearn import tensor as tensor_mod
 
 
 def _params(seed=0, shapes=((384, 16), (16,), (8, 8), (1,))):
@@ -160,10 +161,59 @@ def test_clip_uses_c_kernel():
     print("test_clip_uses_c_kernel OK")
 
 
+# -- C narrow forward (slice 3) ---------------------------------------------
+
+def test_narrow_fwd_c_python_bit_identical():
+    # Forward values AND backward grads exact across the toggle,
+    # 1-d / row block / column block / empty block.
+    rng = random.Random(7)
+    cases = [((16,), 0, 3, 8), ((8, 16), 0, 2, 4), ((8, 16), 1, 4, 8),
+             ((16, 16), 0, 0, 8), ((8, 16), 1, 0, 0), ((8, 16), 0, 8, 0)]
+    for shape, dim, start, length in cases:
+        n = 1
+        for d in shape:
+            n *= d
+        data = [rng.gauss(0, 1) for _ in range(n)]
+        results = []
+        for use_c in (True, False):
+            x = Tensor(list(data), shape=shape, requires_grad=True)
+            old = tensor_mod._C_AVAILABLE
+            tensor_mod._C_AVAILABLE = use_c and dc.C_AVAILABLE
+            try:
+                out = x.narrow(dim, start, length)
+                out.grad = Tensor([1.0] * out.numel, shape=out.shape)
+                out._backward()
+            finally:
+                tensor_mod._C_AVAILABLE = old
+            results.append((out.shape, list(out._data),
+                            list(x.grad._data)))
+        assert results[0] == results[1], f"{shape} dim{dim} differs"
+    print("test_narrow_fwd_c_python_bit_identical OK")
+
+
+def test_narrow_fwd_uses_c_kernel():
+    if not dc.C_AVAILABLE:
+        print("test_narrow_fwd_uses_c_kernel OK (C not built, skipped)")
+        return
+    calls = []
+    real = tensor_mod._narrow_fwd_c
+    tensor_mod._narrow_fwd_c = lambda *a: (calls.append(a), real(*a))[1]
+    try:
+        Tensor([float(i) for i in range(16)], shape=(16,)).narrow(0, 2, 4)
+        Tensor([float(i) for i in range(64)],
+               shape=(8, 8)).narrow(1, 2, 4)
+    finally:
+        tensor_mod._narrow_fwd_c = real
+    assert len(calls) == 2
+    print("test_narrow_fwd_uses_c_kernel OK")
+
+
 if __name__ == "__main__":
     test_adam_c_python_bit_identical()
     test_adam_step_uses_c_kernel()
     test_adam_state_roundtrip_and_zero_size()
     test_clip_c_python_bit_identical()
     test_clip_uses_c_kernel()
+    test_narrow_fwd_c_python_bit_identical()
+    test_narrow_fwd_uses_c_kernel()
     print("day27 tests OK")

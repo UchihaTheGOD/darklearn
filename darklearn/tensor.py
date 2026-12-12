@@ -43,6 +43,7 @@ try:
     from .darkcore import softmax_grads_c as _softmax_grads_c
     from .darkcore import softmax_fwd_c as _softmax_fwd_c
     from .darkcore import narrow_grad_c as _narrow_grad_c
+    from .darkcore import narrow_fwd_c as _narrow_fwd_c
     from .darkcore import accum_into_c as _accum_into_c
 except Exception:  # pragma: no cover - C core missing / old build
     _C_AVAILABLE = False
@@ -62,6 +63,7 @@ except Exception:  # pragma: no cover - C core missing / old build
     _softmax_grads_c = None
     _softmax_fwd_c = None
     _narrow_grad_c = None
+    _narrow_fwd_c = None
     _accum_into_c = None
 
 # Exact-tanh GELU constants (Day 23): the same values as
@@ -367,6 +369,21 @@ class Tensor:
         requires = any(getattr(p, "requires_grad", False) for p in parents)
         out = Tensor(flat, shape=shape, requires_grad=requires,
                      _prev=tuple(parents), _op=op)
+        out._backward = backward_fn
+        return out
+
+    def _new_raw(self, data, shape, parents, op, backward_fn) -> "Tensor":
+        """``_new`` for a fresh ``array('f')`` the caller owns (a C
+        kernel result): takes ownership via ``_from_raw`` instead of
+        ``__init__``'s dispatch + copy, then records the graph node.
+        Day 27: ``narrow``'s forward is 6,432 constructions/epoch
+        and the copy was part of its 0.376s. Never pass a live array
+        another Tensor references (see ``_from_raw``)."""
+        out = Tensor._from_raw(data, shape)
+        out.requires_grad = any(getattr(p, "requires_grad", False)
+                                for p in parents)
+        out._prev = tuple(parents)
+        out._op = op
         out._backward = backward_fn
         return out
 
@@ -1470,9 +1487,17 @@ class Tensor:
             if not 0 <= start and start + length <= n and length >= 0:
                 raise IndexError(f"narrow(0, {start}, {length}) out of "
                                  f"range for length {n}")
-            out_flat = [float(x) for x in self._data[start:start + length]]
-            out = self._new(out_flat, (length,), (self,), "narrow",
-                            lambda: None)
+            if _C_AVAILABLE:
+                # Day 27: C slice + _new_raw (no list comp, no
+                # __init__ copy) — narrow was forward's top sink.
+                out = self._new_raw(
+                    _narrow_fwd_c(self._data, 1, n, 1, start, length),
+                    (length,), (self,), "narrow", lambda: None)
+            else:
+                out_flat = [float(x) for x in
+                            self._data[start:start + length]]
+                out = self._new(out_flat, (length,), (self,), "narrow",
+                                lambda: None)
 
             def _bw1():
                 if out.grad is not None and self.requires_grad:
@@ -1508,21 +1533,28 @@ class Tensor:
             if not 0 <= start and start + length <= n and length >= 0:
                 raise IndexError(f"narrow({dim}, {start}, {length}) out "
                                  f"of range for size {n}")
-            if dim == 0:
-                out_flat = []
-                for r in range(start, start + length):
-                    out_flat.extend(float(x) for x in
-                                    self._data[r * cols:(r + 1) * cols])
-                out_shape = (length, cols)
+            out_shape = (length, cols) if dim == 0 else (rows, length)
+            if _C_AVAILABLE:
+                # Day 27: same C slice as the 1-d case.
+                out = self._new_raw(
+                    _narrow_fwd_c(self._data, rows, cols, dim,
+                                  start, length),
+                    out_shape, (self,), "narrow", lambda: None)
             else:
-                out_flat = []
-                for r in range(rows):
-                    base = r * cols
-                    out_flat.extend(float(self._data[base + c])
-                                    for c in range(start, start + length))
-                out_shape = (rows, length)
-            out = self._new(out_flat, out_shape, (self,), "narrow",
-                            lambda: None)
+                if dim == 0:
+                    out_flat = []
+                    for r in range(start, start + length):
+                        out_flat.extend(float(x) for x in
+                                        self._data[r * cols:(r + 1) * cols])
+                else:
+                    out_flat = []
+                    for r in range(rows):
+                        base = r * cols
+                        out_flat.extend(
+                            float(self._data[base + c])
+                            for c in range(start, start + length))
+                out = self._new(out_flat, out_shape, (self,), "narrow",
+                                lambda: None)
 
             def _bw2():
                 if out.grad is not None and self.requires_grad:

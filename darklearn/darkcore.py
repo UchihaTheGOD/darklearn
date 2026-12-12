@@ -604,6 +604,30 @@ def narrow_grad_c(g, rows: int, cols: int, dim: int, start: int,
     return out
 
 
+def narrow_fwd_c(x, rows: int, cols: int, dim: int, start: int,
+                 length: int):
+    """The narrow forward slice via the C core.
+
+    ``x`` is the flat row-major parent. Returns an ``array('f')``
+    holding the sliced block — rows ``start..start+length`` for
+    ``dim`` 0, columns ``start..start+length`` of each row for
+    ``dim`` 1; the 1-d case is ``rows=1, cols=numel, dim=1``. One
+    Python->C crossing, plain float32 copies — bit-identical to
+    the Python list comps in ``Tensor.narrow``. Raises if C is
+    unavailable, or if the block does not fit the parent shape.
+    """
+    if not C_AVAILABLE:
+        raise RuntimeError("C core not built — run scripts/build_c.py, "
+                           "or use the pure-Python narrow forward "
+                           "instead")
+    if dim not in (0, 1):
+        raise ValueError(f"narrow forward dim must be 0 or 1, got {dim}")
+    raw = _C.narrow_fwd(x, rows, cols, dim, start, length)
+    out = array("f")
+    out.frombytes(raw)
+    return out
+
+
 def tanh_fwd_c(x, n: int):
     """Elementwise tanh via the C core.
 
