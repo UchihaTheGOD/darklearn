@@ -243,6 +243,25 @@ controlled ones.
   and the Day 27 lead. Constructions per epoch: **50,958**
   (unchanged — Day 26 changed loop costs, not counts;
   `_reduce_grad` is still 26,028 calls with the same split).
+  **Day 27:** the epoch is **1.05s** (`profile_forward.py`:
+  forward 0.72s, backward **0.30s, 29.0%**, clip+step
+  **0.03s, 2.4%**) and **1.12s** (`profile_backward.py`:
+  forward 0.80s, backward 0.30s, 26.9%, clip+step 0.02s) and
+  **1.11s** (`profile_train_step.py`: forward 0.66s,
+  backward+clip+step 0.44s) — clip+step fell 0.65s -> 0.03s
+  (the C Adam step + C clip below; it was 35.7% of the epoch,
+  now ~2%), forward is 68–71% of what remains, and `narrow`
+  is gone from the forward top 18 (was 0.376s cumulative).
+  Backward's top sink is now the topo-sort `build` (0.094s
+  cumulative over 63,516 calls in the profiled region), then
+  `matmul_t._bw` (0.083s) and `narrow._bw2` (0.075s, mostly
+  the `narrow_grad_c` wrapper). `_reduce_grad` fell 0.147s ->
+  **0.036s** cumulative (same 26,028 calls). Constructions
+  per epoch: **37,290** (audit; was 50,958 — narrow forward
+  via `_new_raw` removed 6,432 and `_reduce_grad` via
+  `_from_raw` removed 7,236; the audit's `_new` graph-node
+  count undercounts narrow now, constructions is the real
+  metric).
 - **C row-reduction** (Day 21): one C call for the column sums a
   broadcast grad reduction needs (`reduce_rows`: out[c] =
   sum_r g[r*cols+c], double accumulation in row order).
@@ -452,7 +471,18 @@ controlled ones.
   `matmul_t` grads are all in the transformer's hot path;
   its step is 1.80 ms/step, was 2.42 on Day 23). Both
   engines still agree on the final loss to 0.0000 on all
-  three graphs.
+  three graphs. **Day 27:** the tape block step is unchanged
+  at **2.26 ms/step** (forward 0.90, backward 1.01; the
+  per-op table is still flat, biggest branch layernorm
+  0.045 ms, 2.0%) and the transformer ratio moved further
+  against it — **1.80x** (Tensor 1.24 ms/step, tape 2.24;
+  Day 26: 1.25–1.65x), shallow MLP **1.11x**, deep MLP
+  **1.18x**, final-loss gap still 0.0000. Assessment:
+  single-op C kernels are exhausted as a tape lever — the
+  remaining cost is per-record overhead over 28 records/step
+  (forward + backward machinery), so the next tape win would
+  need fewer records per block or a fused block forward, not
+  another kernel. The Tensor engine is the fast path now.
 - **C LayerNorm forward** (Day 25): one C call
   (`layer_norm_fwd`: per-row mean/var in double, returning
   out + the saved x_hat + the per-row inv_std) for
@@ -556,6 +586,38 @@ controlled ones.
   **22.0x / 78.2x / 94.8x** vs the Python loops, and in the
   profiler `matmul_t._bw` fell 0.129s -> **0.083s**
   cumulative over 6,030 calls per epoch.
+- **C Adam/AdamW step + C clip** (Day 27): clip+step was
+  35.7% of the epoch and inside it the Adam Python loop was
+  ~70% (probe over 51 steps on the epoch's param shapes: Adam
+  0.446s, clip 0.080s, zero_grad ~0). One C `adam_step` call
+  per param (moments are `array('d')` now — the same float64
+  values the list state held, so params and moments are
+  bit-identical to the Python loop; AdamW's decay is stored
+  float32 first, exactly like the Python order) and one C
+  `clip_grads` call for all grads (Neumaier compensated norm,
+  matching CPython 3.12 `sum()` — a naive sum differs by
+  ~1 ulp and would move the scale across the toggle).
+  `bench_backward.py`: clip + Adam step **35.94x** vs the
+  Python loops (0.326 vs 11.723 ms/step); probe: Adam
+  0.446 -> 0.015s/51, clip 0.081 -> 0.002s/51.
+- **C narrow forward** (Day 27): one C `narrow_fwd` copy for
+  `Tensor.narrow`'s slice plus `_new_raw` ownership
+  construction (no list comp, no `__init__` copy).
+  `bench_backward.py` forward only: **3.84x** at (8,16),
+  **6.66x** at (16,16), **50.62x** at (8,384); forward+backward
+  **2.12–4.66x**. Plain float32 copies, bit-identical.
+- **`_reduce_grad` via `_from_raw` + C scalar sum** (Day 27):
+  the same-shape pass-through was already free (18,792 calls,
+  0.005s); the row-reduce branch built its grad through
+  `__init__` (a second copy of the fresh C array, 6,834
+  constructions/epoch) and the scalar branch was a Python
+  generator sum (402 calls, 0.025 ms/call — the priciest case
+  per call). Row-reduce 0.028 -> **0.012s**/epoch, scalar
+  0.010 -> **0.001s** (Neumaier `sum_all`, bit-identical to
+  `sum()`). One regression caught by the full suite:
+  `_from_raw` skips `__init__` shape validation, so a
+  (2, 2) -> (3,) reduction stopped raising — the branch now
+  checks the column count explicitly.
 - **C elementwise-mul grads** (Day 19): one C call for both grads
   of a same-shape `a * b` backward (`mul_grads`: G * B and G * A).
   `bench_backward.py`: 1.7–1.9x per mul call vs the Python list
