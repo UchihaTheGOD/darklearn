@@ -3886,3 +3886,189 @@ C GELU grads, forward profile)
    forward's / backward's / clip+step's shares moved.
 6. Write Day 27 entry in this file. Keep each slice to its
    own small commit.
+
+## Day 27 — 2026-12-12 — v0.1.0-day27 (Month 6 — C Adam step, C clip, C narrow forward, _reduce_grad _from_raw)
+
+### Built
+- C Adam/AdamW step (`darklearn/_darkcore.c` +
+  `darklearn/darkcore.py` + `darklearn/optim.py`): new
+  `adam_step(p, g, m, v, lr, b1, b2, bc1, bc2, eps, wd,
+  decoupled)` kernel, one call per param. Day 26 made
+  clip+step (0.65s, 35.7% of the epoch) the lead; the probe
+  (`~/workspace/day27_probe.py`, epoch param shapes, 51 steps)
+  split it: Adam loop 0.446s (~70%), clip 0.080s, zero_grad
+  ~0. Moments are `array('d')` now instead of lists — the
+  same float64 values, so params AND moments are bit-identical
+  to the Python loop; `state_dict` still returns plain lists
+  and old checkpoints load unchanged. AdamW's decoupled decay
+  is stored float32 first, exactly like the Python order.
+  Python loops stay as the fallback.
+- C `clip_grad_norm_` (`clip_grads` kernel): one call for all
+  grad buffers — norm + in-place scale. The sum of squares is
+  Neumaier-compensated in element order, matching CPython
+  3.12's `sum()` (Day 25 lesson): a naive C sum differs by
+  ~1 ulp on adversarial magnitudes and would move the scale,
+  hence the trajectory, across the toggle. Verified exact vs
+  `sum()` on 200 adversarial trials before wiring it in.
+- C narrow forward (`narrow_fwd` kernel) + `Tensor._new_raw`:
+  narrow was forward's top sink (0.376s cumulative, 6,432
+  calls/epoch — list-comp slice + `__init__` copy). The slice
+  is now one C memcpy-style copy and the output takes
+  ownership via `_new_raw` (graph node recorded, no dispatch,
+  no second copy). Plain float32 copies, bit-identical
+  forward and backward. Python list comps stay as fallback.
+- `_reduce_grad` via `_from_raw` + C scalar sum (`sum_all`,
+  Neumaier): the same-shape pass-through was already free
+  (18,792 calls, 0.005s — Day 27 profile confirms slice 3's
+  question: nothing to skip there); the row-reduce branch
+  built its grad through `__init__`, copying the fresh C
+  array again (6,834 constructions/epoch), and the scalar
+  branch was a Python generator sum (402 calls at
+  0.025 ms/call, the priciest case per call).
+- `examples/bench_backward.py`: narrow forward-only and
+  clip+Adam sections (same-process A/B by toggling
+  `tensor._C_AVAILABLE` / `optim._C_AVAILABLE`); the narrow
+  fwd+bwd section relabelled (both halves are C now).
+- README "Performance" updated to the Day 27 numbers.
+  `__version__` bumped to `0.1.0-day27`; four new wrappers
+  exported (`adam_step_c`, `clip_grads_c`, `narrow_fwd_c`,
+  `sum_all_c`).
+- `tests/test_day27.py`: 10 new tests.
+
+### Measured results (2026-12-12, Python 3.12.3, gcc 13.3, local VM)
+- **Clip+step split** (probe, 51 steps, epoch param shapes):
+  Adam 0.446 -> **0.015s**, clip 0.081 -> **0.002s**,
+  clip+step 0.512 -> **0.017s**; zero_grad ~0 throughout.
+  `bench_backward.py` clip + Adam step: **35.94x** vs the
+  Python loops (0.326 vs 11.723 ms/step, same-process A/B).
+- **C narrow forward** (`bench_backward.py`, forward only):
+  (8,16) **3.84x**, (16,16) **6.66x**, (8,384) **50.62x** vs
+  the list comp; forward+backward **2.12x / 2.86x / 4.66x**.
+  Narrow is gone from the forward top 18 (was 0.376s
+  cumulative).
+- **`_reduce_grad`** (`profile_reduce_grad.py`, 26,028 calls,
+  same split): row-reduce 0.028 -> **0.012s**/epoch, scalar
+  0.010 -> **0.001s**, same-shape 0.005s (unchanged, free).
+  In the backward profile `_reduce_grad` fell 0.147s ->
+  **0.036s** cumulative. Row-reduce isolation: 0.0021 ->
+  0.0012 ms/call at (8,16).
+- **Re-profile, tiny-LM epoch** (`profile_forward.py`):
+  forward **0.72s (68.6%)**, backward **0.30s (29.0%)**,
+  clip+step **0.03s (2.4%)**, full epoch **1.05s** (Day 26:
+  1.83s, clip+step 35.7%). `profile_backward.py`: forward
+  0.80s (70.9%), backward 0.30s (26.9%), clip+step 0.02s,
+  epoch **1.12s** (Day 26: 1.88s). `profile_train_step.py`:
+  forward 0.66s (59.8%), backward+clip+step 0.44s, epoch
+  **1.11s** (Day 26: 2.01s). Forward's top sink is now
+  `_new` machinery (0.297s cumulative, 33,015 calls) and
+  `__mul__` (0.269s cumulative, 3,618 calls); backward's is
+  the topo-sort `build` (0.094s cumulative), then
+  `matmul_t._bw` (0.083s) and `narrow._bw2` (0.075s, mostly
+  the `narrow_grad_c` wrapper's own 0.050s).
+- **Audit** (`audit_tensor_churn.py`): **37,290**
+  constructions (was 50,958 — narrow forward -6,432,
+  `_reduce_grad` -7,236), detach 51, `_flatten` 504. The
+  audit's `_new` graph-node count (33,066) undercounts
+  narrow now that it builds via `_new_raw`; constructions
+  is the real metric.
+- **Tape** (`profile_tape_block.py`): **2.26 ms/step**
+  (unchanged; forward 0.90, backward 1.01, per-op table
+  flat, biggest branch layernorm 0.045 ms = 2.0%).
+  `bench_tape_transformer.py`: Tensor 1.24 ms/step, tape
+  2.24 — ratio **1.80x** (Day 26: 1.25–1.65x), gap 0.0000.
+  MLP benches: shallow **1.11x**, deep **1.18x**.
+
+### Test results (2026-12-12, Python 3.12.3, local VM)
+- `python3 tests/test_day27.py` — **10/10 PASS**:
+  `test_adam_c_python_bit_identical`,
+  `test_adam_step_uses_c_kernel`,
+  `test_adam_state_roundtrip_and_zero_size`,
+  `test_clip_c_python_bit_identical`, `test_clip_uses_c_kernel`,
+  `test_narrow_fwd_c_python_bit_identical`,
+  `test_narrow_fwd_uses_c_kernel`,
+  `test_reduce_grad_c_python_bit_identical`,
+  `test_sum_all_matches_python_sum`,
+  `test_reduce_grad_bad_target_still_raises`
+- Full suite: **231/231 PASS** (Day 26's 221 + Day 27's 10;
+  every `tests/test_*.py` run individually, all green —
+  after the `_reduce_grad` guard fix below)
+- `python3 examples/train_mlp.py` — **loss 0.3624 -> 0.0000**
+  (unchanged)
+- `python3 examples/tiny_gpt.py` — **loss 11.2851 -> 0.0001**
+  (unchanged)
+- `python3 examples/generate_text.py` — **greedy reproduces
+  the sentence** (unchanged)
+- `python3 examples/train_tiny_lm.py` — **train 10.1170 ->
+  0.4000 in 12 epochs, val perplexity 1.00, checkpoint meta
+  identical to Day 26** — bit-identical trajectory across
+  all four new C paths (Adam, clip, narrow, scalar sum)
+- `python3 examples/bench_backward.py` — **clip+Adam 35.94x;
+  narrow fwd 3.84–50.62x, fwd+bwd 2.12–4.66x** (see above)
+- `python3 examples/profile_forward.py` — **epoch 1.05s,
+  forward 68.6%, backward 29.0%, clip+step 2.4%**
+- `python3 examples/profile_backward.py` — **epoch 1.12s,
+  backward 26.9%, clip+step 2.2%**
+- `python3 examples/profile_train_step.py` — **epoch 1.11s**
+- `python3 examples/profile_reduce_grad.py` — **26,028
+  calls, row-reduce 0.012s, scalar 0.001s**
+- `python3 examples/audit_tensor_churn.py` — **37,290
+  constructions** (was 50,958)
+- `python3 examples/profile_tape_block.py` — **2.26 ms/step**
+  (unchanged)
+- `python3 examples/bench_tape_transformer.py` — **tape
+  1.80x, gap 0.0000**; `bench_tape_vs_tensor.py` — **shallow
+  1.11x, deep 1.18x**
+
+### Honest notes
+- **Clip+step is solved; forward is the epoch now.** 0.65s
+  (35.7%) -> 0.03s (~2%) in one day, epoch 1.83s -> ~1.05s.
+  What remains is forward machinery: `_new` (0.297s
+  cumulative) + `__init__` (35,829 calls) + `__mul__`
+  (0.269s cumulative over only 3,618 calls — worth a look:
+  which mul case still runs Python loops?). Backward's top
+  is now the topo-sort `build`, not any op.
+- **Tape assessment (Day 27 task 4): single-op C kernels are
+  exhausted.** The per-op table is flat (biggest branch
+  2.0% of the step), the step is unchanged at 2.26 ms, and
+  the transformer ratio worsened to 1.80x because the Tensor
+  engine keeps gaining. The tape's remaining cost is
+  per-record overhead over 28 records/step. A fused block
+  forward / fewer records is the only real lever left, and
+  it is a bigger design change than a daily slice — the
+  Tensor engine is the fast path; the tape stays the
+  correctness/reference engine unless that design work is
+  chosen deliberately.
+- Commit numbering today drifted (slices pushed as
+  (1/6)...(5/6), then the guard fix made it 7, then docs
+  split made 8). The commits themselves are in order; only
+  the denominators in the early messages are stale.
+
+### Bugs fixed during Day 27
+1. Real bug (caught by `test_day21.py` in the full suite):
+   `_reduce_grad`'s row-reduce via `_from_raw` skips
+   `__init__`'s shape validation, so a (2, 2) -> (3,)
+   reduction stopped raising ValueError and returned a
+   2-element array labelled (3,). The branch now checks
+   `cols == target_shape[0]` explicitly; pinned by
+   `test_reduce_grad_bad_target_still_raises` on both paths.
+2. Test-code slip (cleaned before pushing): the first clip
+   bit-identity test rebuilt adversarial grads with tangled
+   rng resets — replaced with a deterministic helper.
+
+### Day 28 — next tasks (Month 6 — optimise, profile-guided)
+1. Forward machinery is the epoch now: profile `_new` /
+   `__init__` (33,015 / 35,829 calls) — can the common ops
+   build via `_new_raw` like narrow does?
+2. `__mul__` is 0.269s cumulative over 3,618 forward calls:
+   which mul case (broadcast/scalar/same-shape) still runs
+   Python loops in the forward?
+3. Backward's top sink is the topo-sort `build` (0.094s
+   cumulative, 63,516 calls in the profiled region): profile
+   its per-call cost.
+4. `narrow_grad_c` wrapper own-time is 0.050s over 6,432
+   calls (the `array.frombytes` copy): assess a bytes-free
+   return or in-place scatter.
+5. Re-profile the tiny-LM epoch after 1–2 and report whether
+   forward's share moved.
+6. Write Day 28 entry in this file. Keep each slice to its
+   own small commit.
