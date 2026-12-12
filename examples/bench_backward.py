@@ -65,6 +65,18 @@ before/after numbers are comparable:
   ``softmax._bw`` the #2 backward sink (0.200s cumulative over
   1,608 calls per tiny-LM epoch — only the construction went on
   Day 24).
+- Adam step + clip (Day 27): the ``optim.Adam.step`` Python loop
+  and ``clip_grad_norm_``'s generator-sum norm vs one C
+  ``adam_step`` call per param + one C ``clip_grads`` call for
+  all grads, A/B'd by toggling ``optim._C_AVAILABLE``. Day 26's
+  profile made clip+step (0.65s, 35.7% of the epoch) bigger than
+  backward; inside it Adam was ~70%, clip most of the rest,
+  zero_grad free.
+- narrow forward (Day 27): the list-comp slice in
+  ``Tensor.narrow`` vs one C ``narrow_fwd`` copy + ``_new_raw``
+  construction, same toggle as below. Day 26's forward profile
+  made narrow the forward phase's top sink (0.376s cumulative
+  over 6,432 calls per tiny-LM epoch).
 - narrow backward (Day 25): the scatter loops in
   ``Tensor.narrow._bw1`` / ``_bw2`` vs one C ``narrow_grad``
   call (a plain copy into a zeroed buffer — bit-identical to
@@ -88,7 +100,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from darklearn import Tensor
 from darklearn import darkcore as dc
+from darklearn import optim as optim_mod
 from darklearn import tensor as tensor_mod
+from darklearn import Adam, clip_grad_norm_
 from darklearn.darkcore import Tape, fused_linear_relu
 
 # Baseline (pre-pooling, 2026-11-28, this VM):
@@ -347,10 +361,10 @@ def _time_softmax(m, n, reps):
 def _time_narrow(m, n, reps):
     """Forward + backward of ``a.narrow(1, 0, n // 2).sum()``, ms per call.
 
-    The Day 25 C path (``narrow_grad``: the scatter in one call)
-    vs the Python scatter loops in ``narrow._bw2``. The forward
-    is the same list comp on both sides, so this is the op ratio,
-    not the backward-only ratio. The caller toggles
+    Day 25 put the backward scatter in C (``narrow_grad``), Day 27
+    the forward slice (``narrow_fwd`` + ``_new_raw``) — both
+    halves are C now, vs the Python list comp + scatter loops.
+    The caller toggles
     ``tensor._C_AVAILABLE`` to A/B it in one process.
     """
     a = Tensor.randn((m, n), seed=0, requires_grad=True)
@@ -359,6 +373,41 @@ def _time_narrow(m, n, reps):
     for _ in range(reps):
         a.zero_grad()
         a.narrow(1, 0, half).sum().backward()
+    return (time.perf_counter() - t0) / reps * 1000.0
+
+
+def _time_adam_clip(reps):
+    """clip + Adam step + zero_grad over the tiny-LM param shapes,
+    ms per step. The caller toggles ``optim._C_AVAILABLE``."""
+    import random
+    rng = random.Random(0)
+    shapes = [(384, 16), (384, 16)] + [(16, 16), (16,)] * 8 + \
+        [(64, 16), (64,), (16, 64), (16,)] * 2 + [(16,), (16,)] * 4
+    params = []
+    for shape in shapes:
+        n = 1
+        for d in shape:
+            n *= d
+        p = Tensor([rng.gauss(0, 0.1) for _ in range(n)],
+                   shape=shape, requires_grad=True)
+        p.grad = Tensor([rng.gauss(0, 0.1) for _ in range(n)],
+                        shape=shape)
+        params.append(p)
+    opt = Adam(params, lr=0.05)
+    t0 = time.perf_counter()
+    for _ in range(reps):
+        clip_grad_norm_(params, 1.0)
+        opt.step()
+    return (time.perf_counter() - t0) / reps * 1000.0
+
+
+def _time_narrow_fwd(m, n, reps):
+    """Forward only of ``a.narrow(1, 0, n // 2)``, ms per call."""
+    a = Tensor.randn((m, n), seed=0, requires_grad=True)
+    half = n // 2
+    t0 = time.perf_counter()
+    for _ in range(reps):
+        a.narrow(1, 0, half)
     return (time.perf_counter() - t0) / reps * 1000.0
 
 
@@ -770,7 +819,7 @@ def main():
             tensor_mod._C_AVAILABLE = True
         print(f"  ({m},{n}): {ms_c:>9.3f} {ms_py:>9.3f} "
               f"{ms_py / ms_c:>7.2f}x")
-    print("\nnarrow forward+backward (ms/call, C scatter vs Python):")
+    print("\nnarrow forward+backward (ms/call, C vs Python):")
     print(f"  {'shape':>18} {'C':>9} {'Python':>9} {'speedup':>8}")
     for (m, n), reps in [((8, 16), 200), ((8, 64), 100),
                          ((8, 384), 50)]:
@@ -787,6 +836,37 @@ def main():
             tensor_mod._C_AVAILABLE = True
         print(f"  ({m},{n}): {ms_c:>9.3f} {ms_py:>9.3f} "
               f"{ms_py / ms_c:>7.2f}x")
+    print("\nnarrow forward only (ms/call, C vs Python list comp):")
+    print(f"  {'shape':>18} {'C':>9} {'Python':>9} {'speedup':>8}")
+    for (m, n), reps in [((8, 16), 2000), ((16, 16), 2000),
+                         ((8, 384), 500)]:
+        if not dc.C_AVAILABLE:
+            print("  C core not built — Python numbers only")
+            ms_py = _time_narrow_fwd(m, n, reps)
+            print(f"  ({m},{n}): {ms_py:>9.3f} (Python only)")
+            continue
+        ms_c = _time_narrow_fwd(m, n, reps)
+        tensor_mod._C_AVAILABLE = False
+        try:
+            ms_py = _time_narrow_fwd(m, n, reps)
+        finally:
+            tensor_mod._C_AVAILABLE = True
+        print(f"  ({m},{n}): {ms_c:>9.3f} {ms_py:>9.3f} "
+              f"{ms_py / ms_c:>7.2f}x")
+    print("\nclip + Adam step over the tiny-LM params "
+          "(ms/step, C vs Python loops):")
+    if not dc.C_AVAILABLE:
+        print("  C core not built — Python numbers only")
+        print(f"  {_time_adam_clip(51):>9.3f} (Python only)")
+    else:
+        ms_c = _time_adam_clip(51)
+        optim_mod._C_AVAILABLE = False
+        try:
+            ms_py = _time_adam_clip(51)
+        finally:
+            optim_mod._C_AVAILABLE = True
+        print(f"  C {ms_c:.3f}  Python {ms_py:.3f}  "
+              f"{ms_py / ms_c:.2f}x")
     print("OK — backward benchmark complete.")
 
 
