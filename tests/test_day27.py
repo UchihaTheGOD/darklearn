@@ -251,6 +251,25 @@ def test_sum_all_matches_python_sum():
     print("test_sum_all_matches_python_sum OK")
 
 
+def test_reduce_grad_bad_target_still_raises():
+    # _from_raw skips __init__ validation; the row-reduce branch
+    # must still reject a target whose length is not the column
+    # count (regression caught by test_day21 in the full suite).
+    g = Tensor([[1.0, 2.0], [3.0, 4.0]])
+    for use_c in (True, False):
+        old = tensor_mod._C_AVAILABLE
+        tensor_mod._C_AVAILABLE = use_c and dc.C_AVAILABLE
+        try:
+            g._reduce_grad(g, (3,))
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("bad reduction did not raise")
+        finally:
+            tensor_mod._C_AVAILABLE = old
+    print("test_reduce_grad_bad_target_still_raises OK")
+
+
 if __name__ == "__main__":
     test_adam_c_python_bit_identical()
     test_adam_step_uses_c_kernel()
@@ -261,4 +280,5 @@ if __name__ == "__main__":
     test_narrow_fwd_uses_c_kernel()
     test_reduce_grad_c_python_bit_identical()
     test_sum_all_matches_python_sum()
+    test_reduce_grad_bad_target_still_raises()
     print("day27 tests OK")

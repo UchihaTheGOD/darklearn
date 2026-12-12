@@ -746,7 +746,11 @@ class Tensor:
                     array("f", [_sum_all_c(grad._data, grad.numel)]),
                     ())
             return Tensor([sum(float(x) for x in grad._data)], shape=())
-        if len(grad.shape) == 2 and len(target_shape) == 1:
+        if len(grad.shape) == 2 and len(target_shape) == 1 \
+                and grad.shape[1] == target_shape[0]:
+            # The cols check matters since Day 27: _from_raw skips
+            # __init__'s shape validation, which used to be what
+            # rejected a (2, 2) -> (3,) reduction (test_day21).
             rows, cols = grad.shape
             if _C_AVAILABLE:
                 # Day 21: one C call for the column sums (double
