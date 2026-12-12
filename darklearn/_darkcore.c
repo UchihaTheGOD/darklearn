@@ -1769,6 +1769,87 @@ darkcore_adam_step(PyObject *self, PyObject *args)
     Py_RETURN_NONE;
 }
 
+/* --- grad clipping ---------------------------------------------------- */
+/* clip_grads(grads, max_norm) -> total norm (float)
+ * grads: sequence of writable float32 buffers (the params' grads).
+ * Day 27: with the Adam step in C, clip_grad_norm_ is the rest of
+ * clip+step — its norm is a Python generator sum over every grad
+ * element (probe: 0.077s/51 calls norm-only on the epoch shapes).
+ * One call for all grads: the sum of squares uses Neumaier
+ * compensated summation in the same element order, because
+ * CPython 3.12's sum() does (Day 25) — a naive C sum would differ
+ * by ~1 ulp on some inputs and move the scale, hence the
+ * trajectory, across the C toggle. Scaling is g[i] *= scale in
+ * double, stored float32, like the Python loop. Returns the
+ * pre-clip total norm; no scaling when total <= max_norm or 0.
+ */
+static PyObject *
+darkcore_clip_grads(PyObject *self, PyObject *args)
+{
+    PyObject *grads_obj;
+    double max_norm;
+    if (!PyArg_ParseTuple(args, "Od", &grads_obj, &max_norm))
+        return NULL;
+    Py_ssize_t count = PySequence_Size(grads_obj);
+    if (count < 0)
+        return NULL;
+    Py_buffer *bufs = PyMem_Calloc(count ? count : 1, sizeof(Py_buffer));
+    if (bufs == NULL)
+        return PyErr_NoMemory();
+    Py_ssize_t opened = 0;
+    for (Py_ssize_t i = 0; i < count; i++) {
+        PyObject *item = PySequence_GetItem(grads_obj, i);
+        if (item == NULL)
+            goto fail;
+        int rc = PyObject_GetBuffer(item, &bufs[i], PyBUF_WRITABLE);
+        Py_DECREF(item);
+        if (rc < 0)
+            goto fail;
+        opened++;
+        if (bufs[i].len % (Py_ssize_t)sizeof(float) != 0) {
+            PyErr_SetString(PyExc_ValueError,
+                            "grad length is not a multiple of 4 bytes");
+            goto fail;
+        }
+    }
+    {
+        double sum = 0.0, comp = 0.0;
+        for (Py_ssize_t i = 0; i < count; i++) {
+            const float *g = (const float *)bufs[i].buf;
+            Py_ssize_t n = bufs[i].len / (Py_ssize_t)sizeof(float);
+            for (Py_ssize_t j = 0; j < n; j++) {
+                double x = (double)g[j];
+                double term = x * x;
+                double t = sum + term;
+                if (fabs(sum) >= fabs(term))
+                    comp += (sum - t) + term;
+                else
+                    comp += (term - t) + sum;
+                sum = t;
+            }
+        }
+        double total = sqrt(sum + comp);
+        if (!(total <= max_norm || total == 0.0)) {
+            double scale = max_norm / total;
+            for (Py_ssize_t i = 0; i < count; i++) {
+                float *g = (float *)bufs[i].buf;
+                Py_ssize_t n = bufs[i].len / (Py_ssize_t)sizeof(float);
+                for (Py_ssize_t j = 0; j < n; j++)
+                    g[j] = (float)((double)g[j] * scale);
+            }
+        }
+        for (Py_ssize_t i = 0; i < opened; i++)
+            PyBuffer_Release(&bufs[i]);
+        PyMem_Free(bufs);
+        return PyFloat_FromDouble(total);
+    }
+fail:
+    for (Py_ssize_t i = 0; i < opened; i++)
+        PyBuffer_Release(&bufs[i]);
+    PyMem_Free(bufs);
+    return NULL;
+}
+
 /* --- fused SGD step -------------------------------------------------- */
 /* fused_sgd(p, g, v_or_None, lr, momentum, wd) -> velocity bytes or None
  * p: writable float32 buffer (params, updated in place).
@@ -1938,6 +2019,9 @@ static PyMethodDef DarkcoreMethods[] = {
     {"adam_step", darkcore_adam_step, METH_VARARGS,
      "adam_step(p, g, m, v, lr, b1, b2, bc1, bc2, eps, wd, decoupled) "
      "-> None: in-place Adam/AdamW step (m/v float64)."},
+    {"clip_grads", darkcore_clip_grads, METH_VARARGS,
+     "clip_grads(grads, max_norm) -> total norm: Neumaier sum of "
+     "squares over all grad buffers, in-place scale if over budget."},
     {"fused_sgd", darkcore_fused_sgd, METH_VARARGS,
      "fused_sgd(p, g, v_or_None, lr, momentum, wd) -> bytes or None: "
      "in-place fused SGD step."},

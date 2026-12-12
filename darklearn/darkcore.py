@@ -760,6 +760,24 @@ def adam_step_c(p, g, m, v, lr: float, b1: float, b2: float,
                  1 if decoupled else 0)
 
 
+def clip_grads_c(grad_arrays, max_norm: float) -> float:
+    """``clip_grad_norm_`` via the C core, in place; returns the
+    pre-clip total L2 norm.
+
+    ``grad_arrays`` is a list of ``array('f')`` grad buffers. One
+    Python->C crossing for all of them: the sum of squares uses
+    Neumaier compensated summation in element order, matching
+    CPython 3.12's ``sum()`` in ``optim.clip_grad_norm_``'s Python
+    path (Day 25 — a naive sum differs by ~1 ulp and would move
+    the scale across the toggle). No scaling when the norm is
+    already within budget or zero. Raises if C is unavailable.
+    """
+    if not C_AVAILABLE:
+        raise RuntimeError("C core not built — run scripts/build_c.py, "
+                           "or use the pure-Python clip instead")
+    return _C.clip_grads(grad_arrays, float(max_norm))
+
+
 def matmul(a, b, m: int, k: int, n: int, block: int = DEFAULT_BLOCK):
     """DarkCore's default matmul: C tiled kernel when built, else rows.
 

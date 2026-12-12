@@ -7,6 +7,7 @@ from array import array
 
 from .darkcore import C_AVAILABLE as _C_AVAILABLE
 from .darkcore import adam_step_c as _adam_step_c
+from .darkcore import clip_grads_c as _clip_grads_c
 from .darkcore import fused_sgd_step
 from .tensor import Tensor
 
@@ -312,6 +313,11 @@ def clip_grad_norm_(params, max_norm: float) -> float:
     grads = [p.grad for p in params if p.grad is not None]
     if not grads:
         return 0.0
+    if _C_AVAILABLE:
+        # Day 27: one C call for norm + scale over all grads (the
+        # norm sum is Neumaier-compensated like sum() below, so the
+        # returned norm and the scaled grads are bit-identical).
+        return _clip_grads_c([g._data for g in grads], max_norm)
     total = math.sqrt(sum(float(x) * float(x)
                           for g in grads for x in g._data))
     if total <= max_norm or total == 0.0:

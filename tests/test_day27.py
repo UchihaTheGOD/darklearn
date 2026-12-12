@@ -15,7 +15,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from darklearn import Adam, AdamW, Tensor
+from darklearn import Adam, AdamW, Tensor, clip_grad_norm_
 from darklearn import darkcore as dc
 from darklearn import optim as optim_mod
 
@@ -109,8 +109,61 @@ def test_adam_state_roundtrip_and_zero_size():
     print("test_adam_state_roundtrip_and_zero_size OK")
 
 
+# -- C clip_grad_norm_ (slice 2) --------------------------------------------
+
+def test_clip_c_python_bit_identical():
+    # Norm AND scaled grads exact across the toggle, including
+    # adversarial magnitudes where a naive sum differs from
+    # CPython 3.12 sum()'s Neumaier compensation by ~1 ulp.
+    def adversarial_params():
+        rng = random.Random(99)
+        params = _params(seed=3)
+        for p in params:
+            p.grad = Tensor(
+                [rng.choice([1e-8, 1e8, 1.0, -3.7, 12345.0])
+                 for _ in range(p.numel)], shape=p.shape)
+        return params
+
+    for max_norm in (1.0, 1e30, 0.0):
+        results = []
+        for use_c in (True, False):
+            params = adversarial_params()
+            old = optim_mod._C_AVAILABLE
+            optim_mod._C_AVAILABLE = use_c and dc.C_AVAILABLE
+            try:
+                total = clip_grad_norm_(params, max_norm)
+            finally:
+                optim_mod._C_AVAILABLE = old
+            results.append((total, [list(p.grad._data)
+                                     for p in params]))
+        assert results[0] == results[1], f"max_norm={max_norm} differs"
+    # No grads / zero grads: 0.0, untouched.
+    p = Tensor([1.0], shape=(1,), requires_grad=True)
+    assert clip_grad_norm_([p], 1.0) == 0.0
+    p.grad = Tensor([0.0], shape=(1,))
+    assert clip_grad_norm_([p], 1.0) == 0.0
+    print("test_clip_c_python_bit_identical OK")
+
+
+def test_clip_uses_c_kernel():
+    if not dc.C_AVAILABLE:
+        print("test_clip_uses_c_kernel OK (C not built, skipped)")
+        return
+    calls = []
+    real = optim_mod._clip_grads_c
+    optim_mod._clip_grads_c = lambda *a: (calls.append(a), real(*a))[1]
+    try:
+        clip_grad_norm_(_params(shapes=((4,),)), 1.0)
+    finally:
+        optim_mod._clip_grads_c = real
+    assert len(calls) == 1
+    print("test_clip_uses_c_kernel OK")
+
+
 if __name__ == "__main__":
     test_adam_c_python_bit_identical()
     test_adam_step_uses_c_kernel()
     test_adam_state_roundtrip_and_zero_size()
+    test_clip_c_python_bit_identical()
+    test_clip_uses_c_kernel()
     print("day27 tests OK")
