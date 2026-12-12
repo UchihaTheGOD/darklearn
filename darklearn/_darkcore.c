@@ -1833,6 +1833,47 @@ darkcore_adam_step(PyObject *self, PyObject *args)
     Py_RETURN_NONE;
 }
 
+/* --- scalar sum ------------------------------------------------------- */
+/* sum_all(x, n) -> float
+ * Neumaier compensated sum of n float32 elements, in order —
+ * matching CPython 3.12's sum(float(v) for v in x) exactly (the
+ * Day 25 lesson, same as clip_grads). Day 27's _reduce_grad
+ * profile: the scalar-sum branch is only 402 calls/epoch but
+ * 0.025 ms/call (a Python generator sum over up to 3,072
+ * elements) — the most expensive _reduce_grad case per call.
+ */
+static PyObject *
+darkcore_sum_all(PyObject *self, PyObject *args)
+{
+    PyObject *x_obj;
+    Py_ssize_t n;
+    if (!PyArg_ParseTuple(args, "On", &x_obj, &n))
+        return NULL;
+    if (n < 0) {
+        PyErr_SetString(PyExc_ValueError, "n must be >= 0");
+        return NULL;
+    }
+    Py_buffer x_buf;
+    if (get_float_buffer(x_obj, &x_buf, "x") < 0) return NULL;
+    if (check_len(&x_buf, n, "x") < 0) {
+        PyBuffer_Release(&x_buf);
+        return NULL;
+    }
+    const float *x = (const float *)x_buf.buf;
+    double sum = 0.0, comp = 0.0;
+    for (Py_ssize_t i = 0; i < n; i++) {
+        double term = (double)x[i];
+        double t = sum + term;
+        if (fabs(sum) >= fabs(term))
+            comp += (sum - t) + term;
+        else
+            comp += (term - t) + sum;
+        sum = t;
+    }
+    PyBuffer_Release(&x_buf);
+    return PyFloat_FromDouble(sum + comp);
+}
+
 /* --- grad clipping ---------------------------------------------------- */
 /* clip_grads(grads, max_norm) -> total norm (float)
  * grads: sequence of writable float32 buffers (the params' grads).
@@ -2087,6 +2128,9 @@ static PyMethodDef DarkcoreMethods[] = {
     {"adam_step", darkcore_adam_step, METH_VARARGS,
      "adam_step(p, g, m, v, lr, b1, b2, bc1, bc2, eps, wd, decoupled) "
      "-> None: in-place Adam/AdamW step (m/v float64)."},
+    {"sum_all", darkcore_sum_all, METH_VARARGS,
+     "sum_all(x, n) -> float: Neumaier compensated sum of n "
+     "float32 elements, matching CPython 3.12 sum()."},
     {"clip_grads", darkcore_clip_grads, METH_VARARGS,
      "clip_grads(grads, max_norm) -> total norm: Neumaier sum of "
      "squares over all grad buffers, in-place scale if over budget."},

@@ -802,6 +802,20 @@ def clip_grads_c(grad_arrays, max_norm: float) -> float:
     return _C.clip_grads(grad_arrays, float(max_norm))
 
 
+def sum_all_c(x, n: int) -> float:
+    """Neumaier compensated sum of ``n`` float32 elements via C.
+
+    Matches ``sum(float(v) for v in x)`` on CPython 3.12 exactly
+    (its ``sum()`` is Neumaier-compensated — Day 25), so the
+    scalar branch of ``Tensor._reduce_grad`` is bit-identical
+    across the toggle. Raises if C is unavailable.
+    """
+    if not C_AVAILABLE:
+        raise RuntimeError("C core not built — run scripts/build_c.py, "
+                           "or use the pure-Python sum instead")
+    return _C.sum_all(x, n)
+
+
 def matmul(a, b, m: int, k: int, n: int, block: int = DEFAULT_BLOCK):
     """DarkCore's default matmul: C tiled kernel when built, else rows.
 

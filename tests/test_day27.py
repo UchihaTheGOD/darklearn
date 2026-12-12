@@ -208,6 +208,49 @@ def test_narrow_fwd_uses_c_kernel():
     print("test_narrow_fwd_uses_c_kernel OK")
 
 
+# -- _reduce_grad _from_raw + C scalar sum (slice 4) ------------------------
+
+def test_reduce_grad_c_python_bit_identical():
+    # Same-shape pass-through, row-reduce and scalar-sum exact
+    # across the toggle (scalar sum is Neumaier in both paths).
+    rng = random.Random(11)
+    for grad_shape, target in (((8, 16), (8, 16)), ((8, 16), (16,)),
+                               ((8, 384), (384,)), ((8, 384), ()),
+                               ((16,), ())):
+        n = 1
+        for d in grad_shape:
+            n *= d
+        data = [rng.choice([1e-8, 1e8, 1.0, -3.7, rng.gauss(0, 1)])
+                for _ in range(n)]
+        results = []
+        for use_c in (True, False):
+            grad = Tensor(list(data), shape=grad_shape)
+            holder = Tensor([0.0] * max(1, n), shape=grad_shape)
+            old = tensor_mod._C_AVAILABLE
+            tensor_mod._C_AVAILABLE = use_c and dc.C_AVAILABLE
+            try:
+                out = holder._reduce_grad(grad, target)
+            finally:
+                tensor_mod._C_AVAILABLE = old
+            results.append((out.shape, list(out._data),
+                            out is grad))
+        assert results[0] == results[1], f"{grad_shape}->{target} differs"
+    print("test_reduce_grad_c_python_bit_identical OK")
+
+
+def test_sum_all_matches_python_sum():
+    if not dc.C_AVAILABLE:
+        print("test_sum_all_matches_python_sum OK (C not built, skipped)")
+        return
+    rng = random.Random(5)
+    for _ in range(50):
+        vals = array("f", [rng.choice([1e-8, 1e8, 1.0, -3.7, 12345.0])
+                           for _ in range(rng.randint(0, 500))])
+        assert dc.sum_all_c(vals, len(vals)) == \
+            sum(float(x) for x in vals)
+    print("test_sum_all_matches_python_sum OK")
+
+
 if __name__ == "__main__":
     test_adam_c_python_bit_identical()
     test_adam_step_uses_c_kernel()
@@ -216,4 +259,6 @@ if __name__ == "__main__":
     test_clip_uses_c_kernel()
     test_narrow_fwd_c_python_bit_identical()
     test_narrow_fwd_uses_c_kernel()
+    test_reduce_grad_c_python_bit_identical()
+    test_sum_all_matches_python_sum()
     print("day27 tests OK")

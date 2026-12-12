@@ -45,6 +45,7 @@ try:
     from .darkcore import narrow_grad_c as _narrow_grad_c
     from .darkcore import narrow_fwd_c as _narrow_fwd_c
     from .darkcore import accum_into_c as _accum_into_c
+    from .darkcore import sum_all_c as _sum_all_c
 except Exception:  # pragma: no cover - C core missing / old build
     _C_AVAILABLE = False
     _matmul_t_c = None
@@ -65,6 +66,7 @@ except Exception:  # pragma: no cover - C core missing / old build
     _narrow_grad_c = None
     _narrow_fwd_c = None
     _accum_into_c = None
+    _sum_all_c = None
 
 # Exact-tanh GELU constants (Day 23): the same values as
 # ``darkcore._GELU_C`` / ``_GELU_A`` and ``nn.GELU``. Defined here
@@ -735,6 +737,14 @@ class Tensor:
         if grad.shape == target_shape:
             return grad
         if target_shape == ():
+            if _C_AVAILABLE:
+                # Day 27: Neumaier C sum (matches sum() exactly)
+                # + _from_raw — this branch was 0.025 ms/call, the
+                # priciest _reduce_grad case, and one of 7,236
+                # grad-Tensor __init__ calls per epoch.
+                return Tensor._from_raw(
+                    array("f", [_sum_all_c(grad._data, grad.numel)]),
+                    ())
             return Tensor([sum(float(x) for x in grad._data)], shape=())
         if len(grad.shape) == 2 and len(target_shape) == 1:
             rows, cols = grad.shape
@@ -745,8 +755,12 @@ class Tensor:
                 # profile made this branch the cost inside
                 # _reduce_grad (0.339s of 29,244 calls per epoch,
                 # 8,442 row-reductions, dominant shape (8, 16)).
-                return Tensor(_reduce_rows_c(grad._data, rows, cols),
-                              shape=target_shape)
+                # Day 27: _from_raw takes ownership of the fresh C
+                # array — __init__ was copying it again (6,834
+                # constructions/epoch in this branch alone).
+                return Tensor._from_raw(
+                    _reduce_rows_c(grad._data, rows, cols),
+                    target_shape)
             summed = [0.0] * cols
             for r in range(rows):
                 for c in range(cols):

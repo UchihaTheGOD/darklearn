@@ -32,7 +32,7 @@ from .darkcore import (Tape, CoreTensor, BufferPool, matmul_tiled,
                        broadcast_op_c, gelu_fwd_c, scalar_grad_c,
                        layer_norm_fwd_c, layer_norm_grads_c,
                        softmax_grads_c, softmax_fwd_c,
-                       narrow_grad_c, tanh_fwd_c, tanh_grads_c, adam_step_c, clip_grads_c, narrow_fwd_c,
+                       narrow_grad_c, tanh_fwd_c, tanh_grads_c, adam_step_c, clip_grads_c, narrow_fwd_c, sum_all_c,
                        fused_linear_relu,
                        fused_sgd_step, fused_sgd_step_py,
                        fused_sgd_step_c, C_AVAILABLE, c_available)
@@ -56,7 +56,7 @@ __all__ = [
     "state_dict", "load_state_dict", "tokenizer_state",
     "load_tokenizer_state", "save_checkpoint", "load_checkpoint",
     "Tape", "CoreTensor", "BufferPool", "matmul_tiled", "matmul_rows",
-    "matmul", "matmul_t_c", "matmul_fwd_c", "matmul_grads_c", "matmul_t_grads_c", "mul_grads_c", "mul_grads_broadcast_c", "accum_into_c", "reduce_rows_c", "gelu_grads_c", "gelu_fwd_c", "broadcast_op_c", "scalar_grad_c", "layer_norm_fwd_c", "layer_norm_grads_c", "softmax_grads_c", "softmax_fwd_c", "narrow_grad_c", "tanh_fwd_c", "tanh_grads_c", "adam_step_c", "clip_grads_c", "narrow_fwd_c", "fused_linear_relu", "fused_sgd_step", "fused_sgd_step_py",
+    "matmul", "matmul_t_c", "matmul_fwd_c", "matmul_grads_c", "matmul_t_grads_c", "mul_grads_c", "mul_grads_broadcast_c", "accum_into_c", "reduce_rows_c", "gelu_grads_c", "gelu_fwd_c", "broadcast_op_c", "scalar_grad_c", "layer_norm_fwd_c", "layer_norm_grads_c", "softmax_grads_c", "softmax_fwd_c", "narrow_grad_c", "tanh_fwd_c", "tanh_grads_c", "adam_step_c", "clip_grads_c", "narrow_fwd_c", "sum_all_c", "fused_linear_relu", "fused_sgd_step", "fused_sgd_step_py",
     "fused_sgd_step_c",
     "C_AVAILABLE", "c_available",
 ]
