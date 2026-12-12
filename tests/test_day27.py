@@ -1,0 +1,116 @@
+"""Day 27 tests (Month 6 — C Adam step, C clip_grad_norm_,
+C narrow forward, _reduce_grad _from_raw).
+
+    python3 tests/test_day27.py
+
+Runs with plain ``python3`` (no pytest needed), like the other
+day files.
+"""
+
+import math
+import random
+import sys
+from array import array
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from darklearn import Adam, AdamW, Tensor
+from darklearn import darkcore as dc
+from darklearn import optim as optim_mod
+
+
+def _params(seed=0, shapes=((384, 16), (16,), (8, 8), (1,))):
+    rng = random.Random(seed)
+    out = []
+    for shape in shapes:
+        n = 1
+        for d in shape:
+            n *= d
+        p = Tensor([rng.gauss(0, 0.5) for _ in range(n)],
+                   shape=shape, requires_grad=True)
+        p.grad = Tensor([rng.gauss(0, 0.5) for _ in range(n)],
+                        shape=shape)
+        out.append(p)
+    return out
+
+
+def _run(opt_cls, use_c, steps=5, **kw):
+    params = _params()
+    opt = opt_cls(params, lr=0.05, **kw)
+    old = optim_mod._C_AVAILABLE
+    optim_mod._C_AVAILABLE = use_c and dc.C_AVAILABLE
+    try:
+        for _ in range(steps):
+            opt.step()
+    finally:
+        optim_mod._C_AVAILABLE = old
+    return ([list(p._data) for p in params],
+            opt.state_dict())
+
+
+# -- C Adam step (slice 1) --------------------------------------------------
+
+def test_adam_c_python_bit_identical():
+    # Params AND the float64 moments (via state_dict) must match
+    # exactly across the toggle — the Day 25 bit-identity standard.
+    for cls, kw in ((Adam, {}), (Adam, {"weight_decay": 0.1}),
+                    (AdamW, {}), (AdamW, {"weight_decay": 0.0})):
+        p_c, s_c = _run(cls, True, **kw)
+        p_py, s_py = _run(cls, False, **kw)
+        assert p_c == p_py, f"{cls.__name__} {kw}: params differ"
+        assert s_c == s_py, f"{cls.__name__} {kw}: state differs"
+    print("test_adam_c_python_bit_identical OK")
+
+
+def test_adam_step_uses_c_kernel():
+    if not dc.C_AVAILABLE:
+        print("test_adam_step_uses_c_kernel OK (C not built, skipped)")
+        return
+    calls = []
+    real = optim_mod._adam_step_c
+    optim_mod._adam_step_c = lambda *a: (calls.append(a), real(*a))[1]
+    try:
+        params = _params(shapes=((4,), (3,)))
+        Adam(params, lr=0.01).step()
+        AdamW(params, lr=0.01).step()
+    finally:
+        optim_mod._adam_step_c = real
+    assert len(calls) == 4, f"expected 4 kernel calls, got {len(calls)}"
+    assert calls[0][-1] is False and calls[-1][-1] is True
+    print("test_adam_step_uses_c_kernel OK")
+
+
+def test_adam_state_roundtrip_and_zero_size():
+    # state_dict/load_state_dict still plain lists of float64, and
+    # a resumed optimizer steps bit-identically to a straight run.
+    p1, s1 = _run(Adam, True, steps=3)
+    params = _params()
+    opt = Adam(params, lr=0.05)
+    for _ in range(2):
+        opt.step()
+    state = opt.state_dict()
+    assert all(isinstance(v, list) for v in state["m"].values())
+    params2 = [Tensor(list(p._data), shape=p.shape,
+                      requires_grad=True) for p in params]
+    for q, p in zip(params2, params):
+        q.grad = Tensor(list(p.grad._data), shape=p.shape)
+    opt2 = Adam(params2, lr=0.999)
+    opt2.load_state_dict(state)
+    opt.step()
+    opt2.step()
+    assert [list(p._data) for p in params] == \
+        [list(p._data) for p in params2]
+    # Zero-size param: no crash on either path.
+    empty = Tensor([], shape=(0,), requires_grad=True)
+    empty.grad = Tensor([], shape=(0,))
+    Adam([empty], lr=0.01).step()
+    AdamW([empty], lr=0.01).step()
+    print("test_adam_state_roundtrip_and_zero_size OK")
+
+
+if __name__ == "__main__":
+    test_adam_c_python_bit_identical()
+    test_adam_step_uses_c_kernel()
+    test_adam_state_roundtrip_and_zero_size()
+    print("day27 tests OK")

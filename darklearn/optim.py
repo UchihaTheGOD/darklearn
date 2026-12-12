@@ -5,6 +5,8 @@ from __future__ import annotations
 import math
 from array import array
 
+from .darkcore import C_AVAILABLE as _C_AVAILABLE
+from .darkcore import adam_step_c as _adam_step_c
 from .darkcore import fused_sgd_step
 from .tensor import Tensor
 
@@ -40,8 +42,12 @@ def _indexed_state(vecs: dict, params) -> dict:
             for i, p in enumerate(params)}
 
 
-def _load_indexed(vecs: dict, state: dict, key: str, params) -> None:
-    """Restore per-param lists from ``state[key]`` into ``vecs``."""
+def _load_indexed(vecs: dict, state: dict, key: str, params,
+                  as_array: bool = False) -> None:
+    """Restore per-param lists from ``state[key]`` into ``vecs``.
+
+    ``as_array=True`` stores ``array('d')`` instead of a list (the
+    Adam moments, Day 27 — same float64 values, C-buffer ready)."""
     saved = state.get(key, {})
     for i, values in saved.items():
         i = int(i)
@@ -52,7 +58,8 @@ def _load_indexed(vecs: dict, state: dict, key: str, params) -> None:
             raise ValueError(f"optimizer state {key}[{i}] has "
                              f"{len(values)} values, param has "
                              f"{params[i].numel}")
-        vecs[id(params[i])] = [float(x) for x in values]
+        vals = [float(x) for x in values]
+        vecs[id(params[i])] = array("d", vals) if as_array else vals
 
 
 class SGD(Optimizer):
@@ -138,8 +145,8 @@ class Adam(Optimizer):
         self.eps = float(eps)
         self.weight_decay = float(weight_decay)
         self.t = 0
-        self._m: dict[int, list[float]] = {}
-        self._v: dict[int, list[float]] = {}
+        self._m: dict[int, array] = {}
+        self._v: dict[int, array] = {}
 
     def state_dict(self) -> dict:
         state = super().state_dict()
@@ -152,8 +159,8 @@ class Adam(Optimizer):
         super().load_state_dict(state)
         if "t" in state:
             self.t = int(state["t"])
-        _load_indexed(self._m, state, "m", self.params)
-        _load_indexed(self._v, state, "v", self.params)
+        _load_indexed(self._m, state, "m", self.params, as_array=True)
+        _load_indexed(self._v, state, "v", self.params, as_array=True)
 
     def step(self) -> None:
         self.t += 1
@@ -163,8 +170,18 @@ class Adam(Optimizer):
         for p in self.params:
             if p.grad is None:
                 continue
-            m = self._m.setdefault(id(p), [0.0] * p.numel)
-            v = self._v.setdefault(id(p), [0.0] * p.numel)
+            m = self._m.setdefault(id(p), array("d", bytes(8 * p.numel)))
+            v = self._v.setdefault(id(p), array("d", bytes(8 * p.numel)))
+            if _C_AVAILABLE:
+                # Day 27: one C call per param — clip+step is now
+                # bigger than backward and this loop was ~70% of it.
+                # m/v are array('d'), the same float64 values the
+                # list state held, so the step is bit-identical to
+                # the Python loop below (pinned in test_day27.py).
+                _adam_step_c(p._data, p.grad._data, m, v, self.lr,
+                             b1, b2, bc1, bc2, self.eps,
+                             self.weight_decay, False)
+                continue
             for i in range(p.numel):
                 gi = float(p.grad._data[i])
                 if self.weight_decay:
@@ -192,8 +209,8 @@ class AdamW(Optimizer):
         self.eps = float(eps)
         self.weight_decay = float(weight_decay)
         self.t = 0
-        self._m: dict[int, list[float]] = {}
-        self._v: dict[int, list[float]] = {}
+        self._m: dict[int, array] = {}
+        self._v: dict[int, array] = {}
 
     def state_dict(self) -> dict:
         state = super().state_dict()
@@ -206,8 +223,8 @@ class AdamW(Optimizer):
         super().load_state_dict(state)
         if "t" in state:
             self.t = int(state["t"])
-        _load_indexed(self._m, state, "m", self.params)
-        _load_indexed(self._v, state, "v", self.params)
+        _load_indexed(self._m, state, "m", self.params, as_array=True)
+        _load_indexed(self._v, state, "v", self.params, as_array=True)
 
     def step(self) -> None:
         self.t += 1
@@ -217,12 +234,20 @@ class AdamW(Optimizer):
         for p in self.params:
             if p.grad is None:
                 continue
+            m = self._m.setdefault(id(p), array("d", bytes(8 * p.numel)))
+            v = self._v.setdefault(id(p), array("d", bytes(8 * p.numel)))
+            if _C_AVAILABLE:
+                # Day 27: same C step as Adam, decoupled=True — the
+                # kernel stores the decay float32 first, exactly
+                # like the Python decay loop below.
+                _adam_step_c(p._data, p.grad._data, m, v, self.lr,
+                             b1, b2, bc1, bc2, self.eps,
+                             self.weight_decay, True)
+                continue
             # decoupled decay first: plain SGD-style shrink, NOT in the grad
             if self.weight_decay:
                 for i in range(p.numel):
                     p._data[i] -= self.lr * self.weight_decay * float(p._data[i])
-            m = self._m.setdefault(id(p), [0.0] * p.numel)
-            v = self._v.setdefault(id(p), [0.0] * p.numel)
             for i in range(p.numel):
                 gi = float(p.grad._data[i])
                 m[i] = b1 * m[i] + (1.0 - b1) * gi

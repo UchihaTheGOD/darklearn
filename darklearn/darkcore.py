@@ -738,6 +738,28 @@ def accum_into_c(dst, src):
     _C.accum(dst, src)
 
 
+def adam_step_c(p, g, m, v, lr: float, b1: float, b2: float,
+                bc1: float, bc2: float, eps: float, wd: float,
+                decoupled: bool):
+    """One Adam/AdamW step for one param via the C core, in place.
+
+    ``p`` / ``g`` are ``array('f')`` (param / grad), ``m`` / ``v``
+    are ``array('d')`` moments — float64, the same doubles the old
+    list state held, so ``state_dict`` values are unchanged. With
+    ``decoupled=False`` (Adam) weight decay goes into the grad
+    (``gi = g + wd*p``); with ``decoupled=True`` (AdamW) the decay
+    ``p -= lr*wd*p`` is stored float32 first, then ``gi = g`` —
+    exactly ``optim.Adam.step`` / ``optim.AdamW.step``'s order, so
+    params and moments are bit-identical to the Python loop. One
+    Python->C crossing per param. Raises if C is unavailable.
+    """
+    if not C_AVAILABLE:
+        raise RuntimeError("C core not built — run scripts/build_c.py, "
+                           "or use the pure-Python Adam loop instead")
+    _C.adam_step(p, g, m, v, lr, b1, b2, bc1, bc2, eps, wd,
+                 1 if decoupled else 0)
+
+
 def matmul(a, b, m: int, k: int, n: int, block: int = DEFAULT_BLOCK):
     """DarkCore's default matmul: C tiled kernel when built, else rows.
 

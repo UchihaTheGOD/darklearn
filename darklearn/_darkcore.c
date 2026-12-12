@@ -1677,6 +1677,98 @@ darkcore_fused_linear_relu(PyObject *self, PyObject *args)
     return res;
 }
 
+/* --- Adam step -------------------------------------------------------- */
+/* adam_step(p, g, m, v, lr, b1, b2, bc1, bc2, eps, wd, decoupled) -> None
+ * p: writable float32 buffer (params, updated in place).
+ * g: readable float32 buffer (grads, same length as p).
+ * m, v: writable float64 buffers (first/second moments, same length).
+ * Day 27's profile: clip+step (0.65s, 35.7% of the tiny-LM epoch)
+ * is bigger than backward now, and inside it the Adam Python loop
+ * is ~70% (probe: Adam 0.446s vs clip 0.080s vs zero_grad ~0 over
+ * 51 steps on the epoch's param shapes); zero_grad is free. One C
+ * pass per param, same evaluation order as optim.Adam / AdamW:
+ *   coupled (Adam):    gi = g[i] + wd*p[i]      (wd in the grad)
+ *   decoupled (AdamW): p[i] -= lr*wd*p[i] first, stored float32,
+ *                      then gi = g[i]
+ *   m[i] = b1*m[i] + (1-b1)*gi;  v[i] = b2*v[i] + (1-b2)*gi*gi
+ *   p[i] -= lr * (m[i]/bc1) / (sqrt(v[i]/bc2) + eps)
+ * m/v stay float64 (array('d') on the Python side — the same
+ * doubles the old list state held), so the state and the float32
+ * params are bit-identical to the Python loop. No -march flags are
+ * used, so no FMA contraction can change the rounding.
+ */
+static PyObject *
+darkcore_adam_step(PyObject *self, PyObject *args)
+{
+    PyObject *p_obj, *g_obj, *m_obj, *v_obj;
+    double lr, b1, b2, bc1, bc2, eps, wd;
+    long decoupled;
+    if (!PyArg_ParseTuple(args, "OOOOdddddddl", &p_obj, &g_obj,
+                          &m_obj, &v_obj, &lr, &b1, &b2, &bc1, &bc2,
+                          &eps, &wd, &decoupled))
+        return NULL;
+
+    Py_buffer p_buf, g_buf, m_buf, v_buf;
+    if (PyObject_GetBuffer(p_obj, &p_buf, PyBUF_WRITABLE) < 0)
+        return NULL;
+    if (PyObject_GetBuffer(g_obj, &g_buf, PyBUF_SIMPLE) < 0) {
+        PyBuffer_Release(&p_buf);
+        return NULL;
+    }
+    if (PyObject_GetBuffer(m_obj, &m_buf, PyBUF_WRITABLE) < 0) {
+        PyBuffer_Release(&p_buf);
+        PyBuffer_Release(&g_buf);
+        return NULL;
+    }
+    if (PyObject_GetBuffer(v_obj, &v_buf, PyBUF_WRITABLE) < 0) {
+        PyBuffer_Release(&p_buf);
+        PyBuffer_Release(&g_buf);
+        PyBuffer_Release(&m_buf);
+        return NULL;
+    }
+    Py_ssize_t n = p_buf.len / (Py_ssize_t)sizeof(float);
+    if (p_buf.len % (Py_ssize_t)sizeof(float) != 0 ||
+        g_buf.len < n * (Py_ssize_t)sizeof(float) ||
+        m_buf.len < n * (Py_ssize_t)sizeof(double) ||
+        v_buf.len < n * (Py_ssize_t)sizeof(double)) {
+        PyErr_SetString(PyExc_ValueError,
+                        "p and g must hold the same number of float32 "
+                        "elements and m and v the same number of "
+                        "float64 elements");
+        PyBuffer_Release(&p_buf);
+        PyBuffer_Release(&g_buf);
+        PyBuffer_Release(&m_buf);
+        PyBuffer_Release(&v_buf);
+        return NULL;
+    }
+
+    float *p = (float *)p_buf.buf;
+    const float *g = (const float *)g_buf.buf;
+    double *m = (double *)m_buf.buf;
+    double *v = (double *)v_buf.buf;
+    if (decoupled && wd != 0.0) {
+        for (Py_ssize_t i = 0; i < n; i++)
+            p[i] = (float)((double)p[i] - lr * wd * (double)p[i]);
+    }
+    for (Py_ssize_t i = 0; i < n; i++) {
+        double gi = (double)g[i];
+        if (!decoupled && wd != 0.0)
+            gi += wd * (double)p[i];
+        m[i] = b1 * m[i] + (1.0 - b1) * gi;
+        v[i] = b2 * v[i] + (1.0 - b2) * gi * gi;
+        double m_hat = m[i] / bc1;
+        double v_hat = v[i] / bc2;
+        p[i] = (float)((double)p[i] -
+                       lr * m_hat / (sqrt(v_hat) + eps));
+    }
+
+    PyBuffer_Release(&p_buf);
+    PyBuffer_Release(&g_buf);
+    PyBuffer_Release(&m_buf);
+    PyBuffer_Release(&v_buf);
+    Py_RETURN_NONE;
+}
+
 /* --- fused SGD step -------------------------------------------------- */
 /* fused_sgd(p, g, v_or_None, lr, momentum, wd) -> velocity bytes or None
  * p: writable float32 buffer (params, updated in place).
@@ -1843,6 +1935,9 @@ static PyMethodDef DarkcoreMethods[] = {
      "float32 buffers of the same length."},
     {"fused_linear_relu", darkcore_fused_linear_relu, METH_VARARGS,
      "fused_linear_relu(x, w, b, batch, in_f, out_f) -> (bytes, bytes)."},
+    {"adam_step", darkcore_adam_step, METH_VARARGS,
+     "adam_step(p, g, m, v, lr, b1, b2, bc1, bc2, eps, wd, decoupled) "
+     "-> None: in-place Adam/AdamW step (m/v float64)."},
     {"fused_sgd", darkcore_fused_sgd, METH_VARARGS,
      "fused_sgd(p, g, v_or_None, lr, momentum, wd) -> bytes or None: "
      "in-place fused SGD step."},
