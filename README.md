@@ -261,7 +261,25 @@ controlled ones.
   via `_new_raw` removed 6,432 and `_reduce_grad` via
   `_from_raw` removed 7,236; the audit's `_new` graph-node
   count undercounts narrow now, constructions is the real
-  metric).
+  metric). **Day 28:** the epoch is **1.20s**
+  (`profile_forward.py`) and **1.21s**
+  (`profile_train_step.py`: forward 0.76s, 63.3%,
+  backward+clip+step 0.44s) — the absolute is up from Day
+  27's 1.05s because the shared VM ran slower today (the
+  same run read 1.28–1.40s), so the phase split is the
+  comparable number. `__mul__` forward fell 96.16 -> **24.71
+  ms/epoch** (broadcast 68.43 -> 10.22 ms, scalar 19.92 ->
+  10.77 ms, same-shape 7.80 -> 3.73 ms — the C
+  `broadcast_op` kernel plus a dedicated `scalar_op` kernel
+  that keeps the scalar as a double; see the 1-ulp bug below).
+  Constructions per epoch: **8,799** (audit; was 37,290 —
+  `_new` now takes ownership of fresh C arrays via
+  `_new_raw`, skipping `__init__` for 28,491 calls; `_new`
+  graph nodes unchanged at 33,066, detach 51, `_flatten`
+  504). Backward's top sink is still the topo-sort `build`
+  (now iterative — see below), then `matmul_t._bw` and
+  `narrow._bw2` (the `narrow_grad_c` wrapper's bytes +
+  `frombytes` is gone — the scatter now writes in place).
 - **C row-reduction** (Day 21): one C call for the column sums a
   broadcast grad reduction needs (`reduce_rows`: out[c] =
   sum_r g[r*cols+c], double accumulation in row order).
@@ -477,12 +495,21 @@ controlled ones.
   0.045 ms, 2.0%) and the transformer ratio moved further
   against it — **1.80x** (Tensor 1.24 ms/step, tape 2.24;
   Day 26: 1.25–1.65x), shallow MLP **1.11x**, deep MLP
-  **1.18x**, final-loss gap still 0.0000. Assessment:
-  single-op C kernels are exhausted as a tape lever — the
-  remaining cost is per-record overhead over 28 records/step
-  (forward + backward machinery), so the next tape win would
-  need fewer records per block or a fused block forward, not
-  another kernel. The Tensor engine is the fast path now.
+  **1.18x**, final-loss gap still 0.0000. **Day 28:** the
+  tape block step is **3.30 ms/step** (forward 1.28,
+  backward 1.52 — the absolute moved with the slower VM;
+  the comparable number is the ratio) and the transformer
+  ratio moved further against it — **2.28x** (Tensor 1.31
+  ms/step, tape 3.00; Day 27: 1.80x), shallow MLP **1.26x**,
+  deep MLP **1.37x**, final-loss gap still 0.0000.
+  Assessment (unchanged): single-op C kernels are exhausted
+  as a tape lever — the remaining cost is per-record overhead
+  over 28 records/step (forward + backward machinery), so
+  the next tape win would need fewer records per block or a
+  fused block forward, not another kernel. Day 28 widened
+  the gap by optimising Tensor's forward machinery (mul,
+  `_new`) with no tape-side change. The Tensor engine is
+  the fast path now.
 - **C LayerNorm forward** (Day 25): one C call
   (`layer_norm_fwd`: per-row mean/var in double, returning
   out + the saved x_hat + the per-row inv_std) for
@@ -618,6 +645,46 @@ controlled ones.
   `_from_raw` skips `__init__` shape validation, so a
   (2, 2) -> (3,) reduction stopped raising — the branch now
   checks the column count explicitly.
+- **`_new` takes ownership of fresh arrays** (Day 28): every
+  C kernel returns a fresh `array('f')`, so `Tensor._new` now
+  routes array arguments straight to `_new_raw` instead of
+  through `__init__` (which copied the array). Isolated:
+  `_new` on a fresh array 6.0 -> **1.5 us/call** (n=128),
+  80.8 -> **2.2 us/call** (n=3072); the audit's
+  `__init__` calls fell 37,290 -> **8,799** per epoch. A
+  list argument still copies (the caller may reuse it).
+- **C broadcast mul + C scalar op** (Day 28): `__mul__`'s
+  forward is one C call per case — tensor–tensor broadcast
+  and reversed via `broadcast_op_c`, scalar via the new
+  `scalar_op_c`, which takes the scalar as a **double**. The
+  first version reused the broadcast kernel for the scalar
+  case (rows=n, cols=1) and that rounded the scalar to
+  float32 first: for SDPA's `1/sqrt(8)` the forward differed
+  by **1 ulp**, moving `train_tiny_lm`'s epoch 1 from 10.1170
+  to 10.1171 and its stopping epoch 12 to 17 — caught by the
+  Day 25 bit-identity standard and fixed the same day, the
+  trajectory now back to 12 epochs, 10.1170 -> 0.4000,
+  ppl 1.00, and the one-batch probe bit-identical (0.000e+00)
+  across C, recursive-build and pure-Python. `add_scalar` /
+  `sub_scalar` use the same kernel (same bug class); `s - a`
+  keeps the Python path. `bench_backward.py`: broadcast mul
+  fwd+bwd **3.78–7.46x**, scalar mul **0.91–2.65x** (the
+  (32,32) 0.91x cell is VM noise at ~0.4 ms absolute).
+- **In-place narrow scatter** (Day 28): `narrow._bw1` /
+  `_bw2` now scatter into the caller's zeroed array via
+  `narrow_scatter_into` instead of allocating a bytes object
+  and copying it back with `frombytes` (the wrapper's
+  0.4–1.1 us/call of own time). Plain float32 copies,
+  bit-identical to `narrow_grad_c` and to the Python scatter.
+- **Iterative topo `build`** (Day 28): `Tensor.backward`'s
+  recursive graph walk is an explicit `(node, done)` marker
+  stack (parents pushed reversed, pop order matches recursion
+  exactly). A 2,000-node chain no longer hits
+  `RecursionError`; grads and topo order verified identical
+  to the recursive version, **1.15x** on a ~1,000-node
+  backward. The topo `build` is still backward's top sink
+  (0.094s cumulative) — its cost is the walk itself, not
+  recursion.
 - **C elementwise-mul grads** (Day 19): one C call for both grads
   of a same-shape `a * b` backward (`mul_grads`: G * B and G * A).
   `bench_backward.py`: 1.7–1.9x per mul call vs the Python list
