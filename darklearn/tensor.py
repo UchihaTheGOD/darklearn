@@ -36,6 +36,7 @@ try:
     from .darkcore import reduce_rows_c as _reduce_rows_c
     from .darkcore import broadcast_op_c as _broadcast_op_c
     from .darkcore import scalar_grad_c as _scalar_grad_c
+    from .darkcore import scalar_op_c as _scalar_op_c
     from .darkcore import gelu_grads_c as _gelu_grads_c
     from .darkcore import gelu_fwd_c as _gelu_fwd_c
     from .darkcore import layer_norm_fwd_c as _layer_norm_fwd_c
@@ -57,6 +58,7 @@ except Exception:  # pragma: no cover - C core missing / old build
     _reduce_rows_c = None
     _broadcast_op_c = None
     _scalar_grad_c = None
+    _scalar_op_c = None
     _gelu_grads_c = None
     _gelu_fwd_c = None
     _layer_norm_fwd_c = None
@@ -440,7 +442,14 @@ class Tensor:
     def __add__(self, other):
         if _is_scalar(other):
             s = float(other)
-            out_flat = [a + s for a in self._data]
+            if _C_AVAILABLE:
+                # Day 28: same scalar_op_c treatment as mul_scalar
+                # (s stays a double — the broadcast kernel would
+                # round it to float32 first, a 1-ulp difference
+                # for a non-exact scalar).
+                out_flat = _scalar_op_c(self._data, s, self.numel, 0)
+            else:
+                out_flat = [a + s for a in self._data]
             out = self._new(out_flat, self.shape, (self,), "add_scalar",
                             lambda: None)
 
@@ -497,7 +506,12 @@ class Tensor:
     def __sub__(self, other):
         if _is_scalar(other):
             s = float(other)
-            out_flat = [a - s for a in self._data]
+            if _C_AVAILABLE:
+                # Day 28: same scalar_op_c treatment as mul_scalar
+                # (s stays a double — see __add__).
+                out_flat = _scalar_op_c(self._data, s, self.numel, 1)
+            else:
+                out_flat = [a - s for a in self._data]
             out = self._new(out_flat, self.shape, (self,), "sub_scalar",
                             lambda: None)
 
@@ -565,14 +579,19 @@ class Tensor:
         if _is_scalar(other):
             s = float(other)
             if _C_AVAILABLE:
-                # Day 28: scalar mul forward in one C call (rows=n,
-                # cols=1 — the scalar case broadcast_op_c already
-                # documents). The Day 28 profile: scalar mul is
-                # 1,608 calls / 19.92 ms per epoch, all in the list
-                # comp below. Division keeps the Python path (see
-                # __truediv__: C would return inf on div by zero).
-                out_flat = _broadcast_op_c(self._data, array("f", [s]),
-                                           self.numel, 1, 2)
+                # Day 28: scalar mul forward in one C call — via
+                # scalar_op_c, which takes s as a double. The first
+                # version reused broadcast_op_c (rows=n, cols=1),
+                # but that reads s from a float32 buffer, rounding
+                # it first: for SDPA's 1/sqrt(8) the forward
+                # differed by 1 ulp and moved train_tiny_lm's
+                # epoch 1 (10.1170 -> 10.1171) and its stopping
+                # epoch (12 -> 17). The Day 28 profile: scalar mul
+                # is 1,608 calls / 19.92 ms per epoch, all in the
+                # list comp below. Division keeps the Python path
+                # (see __truediv__: C would return inf on div by
+                # zero).
+                out_flat = _scalar_op_c(self._data, s, self.numel, 2)
             else:
                 out_flat = [a * s for a in self._data]
             out = self._new(out_flat, self.shape, (self,), "mul_scalar",
@@ -1442,15 +1461,29 @@ class Tensor:
         topo: list[Tensor] = []
         visited: set[int] = set()
 
-        def build(node: "Tensor"):
+        # Day 28: iterative post-order DFS — the recursive build was
+        # backward's top sink (0.073s own / 0.103s cumulative over
+        # 63,516 calls per tiny-LM epoch, ~1.15 us/call of
+        # function-call overhead per node). The (node, done) marker
+        # stack visits parents in the same order as the recursion
+        # (parents pushed reversed, so they pop in order), so the
+        # topo order — and therefore the grad-accumulation order —
+        # is identical to the recursive version (pinned by the
+        # deep-chain test and by train_tiny_lm's bit-identical
+        # trajectory). A side benefit: no recursion limit on deep
+        # graphs (a 2,000-node chain used to RecursionError).
+        stack: list[tuple[Tensor, bool]] = [(self, False)]
+        while stack:
+            node, done = stack.pop()
+            if done:
+                topo.append(node)
+                continue
             if id(node) in visited:
-                return
+                continue
             visited.add(id(node))
-            for p in node._prev:
-                build(p)
-            topo.append(node)
-
-        build(self)
+            stack.append((node, True))
+            for p in reversed(node._prev):
+                stack.append((p, False))
         for node in reversed(topo):
             node._backward()
 

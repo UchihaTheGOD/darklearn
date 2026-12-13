@@ -1608,6 +1608,71 @@ darkcore_scalar_grad(PyObject *self, PyObject *args)
     return out;
 }
 
+/* --- scalar forward --------------------------------------------------- */
+/* scalar_op(x, s, n, op) -> bytes
+ * Elementwise scalar forward: out[i] = x[i] OP s, op 0=add, 1=sub,
+ * 2=mul. ``s`` is a double, NOT rounded to float32 first: Tensor's
+ * Python list comps work on the full float64 scalar (e.g. SDPA's
+ * 1/sqrt(8) = 0.3535533905932738), and rounding s to float32 first —
+ * what the Day 28 broadcast_op reuse did (array("f", [s])) — differs
+ * by 1 ulp (found by the Day 28 train_tiny_lm probe: epoch 1 moved
+ * 10.1170 -> 10.1171 and the stopping epoch 12 -> 17). Each element
+ * is computed in double and stored as float32 — the same rounding
+ * as the Python list comps, so the forward is bit-identical across
+ * the toggle. Division is not an op here (Python float division by
+ * zero raises ZeroDivisionError, C would return inf) — ``div``
+ * keeps its Python path. Zero-size inputs return empty bytes.
+ */
+static PyObject *
+darkcore_scalar_op(PyObject *self, PyObject *args)
+{
+    PyObject *x_obj;
+    double s;
+    Py_ssize_t n;
+    long op;
+    if (!PyArg_ParseTuple(args, "Odnl", &x_obj, &s, &n, &op))
+        return NULL;
+    if (n < 0) {
+        PyErr_SetString(PyExc_ValueError, "n must be >= 0");
+        return NULL;
+    }
+    if (op < 0 || op > 2) {
+        PyErr_SetString(PyExc_ValueError,
+                        "op must be 0 (add), 1 (sub) or 2 (mul)");
+        return NULL;
+    }
+
+    Py_buffer x_buf;
+    if (get_float_buffer(x_obj, &x_buf, "x") < 0) return NULL;
+    if (check_len(&x_buf, n, "x") < 0) {
+        PyBuffer_Release(&x_buf);
+        return NULL;
+    }
+
+    PyObject *out = PyBytes_FromStringAndSize(
+        NULL, n * (Py_ssize_t)sizeof(float));
+    if (out == NULL) {
+        PyBuffer_Release(&x_buf);
+        return NULL;
+    }
+    float *x = (float *)x_buf.buf;
+    float *o = (float *)PyBytes_AS_STRING(out);
+
+    if (op == 0) {
+        for (Py_ssize_t i = 0; i < n; i++)
+            o[i] = (float)((double)x[i] + s);
+    } else if (op == 1) {
+        for (Py_ssize_t i = 0; i < n; i++)
+            o[i] = (float)((double)x[i] - s);
+    } else {
+        for (Py_ssize_t i = 0; i < n; i++)
+            o[i] = (float)((double)x[i] * s);
+    }
+
+    PyBuffer_Release(&x_buf);
+    return out;
+}
+
 /* --- in-place accumulation -------------------------------------------- */
 /* accum(dst, src) -> None
  * In-place ``dst[i] += src[i]`` over len(dst) float32 elements.
@@ -2120,6 +2185,10 @@ static PyMethodDef DarkcoreMethods[] = {
     {"scalar_grad", darkcore_scalar_grad, METH_VARARGS,
      "scalar_grad(g, s, n, op) -> bytes: "
      "g * s (op 0) or g / s (op 1) — the scalar mul/div backward."},
+    {"scalar_op", darkcore_scalar_op, METH_VARARGS,
+     "scalar_op(x, s, n, op) -> bytes: "
+     "x + s (op 0), x - s (op 1) or x * s (op 2) — the scalar "
+     "add/sub/mul forward, s kept as a double."},
     {"accum", darkcore_accum, METH_VARARGS,
      "accum(dst, src) -> None: in-place dst[i] += src[i] over "
      "float32 buffers of the same length."},

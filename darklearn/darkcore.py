@@ -694,12 +694,20 @@ def broadcast_op_c(a, b, rows: int, cols: int, op: int):
     ``out[i] = a[i] OP b[i % cols]``. ``op`` is 0 (add), 1 (sub) or
     2 (mul); anything else raises ``ValueError``. ``rows=1``,
     ``cols=n`` is the same-shape case; ``rows=m``, ``cols=n`` is
-    the (m, n) + (n,) bias-add case; ``rows=n``, ``cols=1`` is a
-    scalar ``b`` broadcast over ``n`` elements. One Python->C
-    crossing, each element computed in double and stored as
-    float32 — matches ``Tensor.__add__`` / ``__sub__`` /
-    ``__mul__``'s Python list comps to float32 rounding. Raises if
-    C is unavailable. Division is not an op here (Python float
+    the (m, n) + (n,) bias-add case. One Python->C crossing, each
+    element computed in double and stored as float32 — matches
+    ``Tensor.__add__`` / ``__sub__`` / ``__mul__``'s Python list
+    comps to float32 rounding for tensor operands (whose elements
+    are already float32 values). A Python scalar must NOT ride as
+    ``rows=n``, ``cols=1`` here: the kernel would read it from a
+    float32 buffer, rounding it first, while the Python list comps
+    use the full float64 scalar — a 1-ulp difference for a
+    non-exact scalar such as 1/sqrt(8) (Day 28). Scalar forwards
+    use ``scalar_op_c`` instead (it takes ``s`` as a double); the
+    tape's ``_elementwise_c`` scalar case is exempt because the
+    tape wraps scalars into 0-d float32 tensors first, so both
+    its paths read the same rounded value. Raises if C is
+    unavailable. Division is not an op here (Python float
     division by zero raises, C would return inf) — ``div`` keeps
     its Python path. The kernel's operand order is fixed (matrix
     first, row second), so a caller with the reversed orientation
@@ -739,6 +747,35 @@ def scalar_grad_c(g, s: float, n: int, op: int):
         raise ValueError(f"scalar grad op must be 0 (mul) or 1 (div), "
                          f"got {op}")
     raw = _C.scalar_grad(g, s, n, op)
+    out = array("f")
+    out.frombytes(raw)
+    return out
+
+
+def scalar_op_c(x, s: float, n: int, op: int):
+    """One scalar elementwise forward via the C core.
+
+    ``x`` is flat row-major, ``n`` elements; ``s`` is the Python
+    scalar to add (op 0), subtract (op 1) or multiply (op 2) by.
+    Returns an ``array('f')``. One Python->C crossing, each element
+    computed in double and stored as float32 — matches the Python
+    list comps in ``Tensor.__add__`` / ``__sub__`` / ``__mul__``'s
+    scalar forwards exactly. ``s`` is passed as a double on purpose:
+    the broadcast kernel rounds its operand to float32 first, which
+    differs by 1 ulp for a non-exact scalar such as SDPA's
+    1/sqrt(8) (Day 28 probe: that rounding moved train_tiny_lm's
+    epoch 1 from 10.1170 to 10.1171 and its stopping epoch 12 to
+    17). Division is not an op (Python float division by zero
+    raises ZeroDivisionError; the C kernel would return inf).
+    Raises if C is unavailable.
+    """
+    if not C_AVAILABLE:
+        raise RuntimeError("C core not built — run scripts/build_c.py, "
+                           "or use the pure-Python scalar op instead")
+    if op not in (0, 1, 2):
+        raise ValueError(f"scalar op must be 0 (add), 1 (sub) or 2 (mul), "
+                         f"got {op}")
+    raw = _C.scalar_op(x, s, n, op)
     out = array("f")
     out.frombytes(raw)
     return out
@@ -1971,7 +2008,7 @@ __all__ = [
     "narrow_grad_c",
     "tanh_fwd_c", "tanh_grads_c",
     "reduce_rows_c",
-    "broadcast_op_c", "scalar_grad_c",
+    "broadcast_op_c", "scalar_grad_c", "scalar_op_c",
     "accum_into_c",
     "fused_linear_relu_raw", "fused_linear_relu_c", "fused_linear_relu",
     "fused_sgd_step", "fused_sgd_step_py", "fused_sgd_step_c",

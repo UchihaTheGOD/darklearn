@@ -93,9 +93,12 @@ def test_new_array_grads_parity_and_gradcheck():
 # -- C mul forward: broadcast + scalar (slice 3) ---------------------------
 
 def test_mul_forward_uses_c_kernel():
-    # Scalar mul -> (n, 1, 2), (m, n) * (n,) broadcast -> (m, n, 2),
-    # reversed (n,) * (m, n) -> (m, n, 2) with the operands swapped
-    # into the kernel's (matrix, row) order. A spy counts the calls.
+    # (m, n) * (n,) broadcast -> (m, n, 2), reversed (n,) * (m, n)
+    # -> (m, n, 2) with the operands swapped into the kernel's
+    # (matrix, row) order. A spy counts the calls. Scalar mul does
+    # NOT appear here — it goes through scalar_op_c (the
+    # broadcast_op reuse rounded s to float32 first, a 1-ulp
+    # difference; see test_scalar_forward_parity_nonexact).
     from darklearn import darkcore as dc
     if not dc.C_AVAILABLE:
         print("SKIP test_mul_forward_uses_c_kernel (C core not built)")
@@ -111,13 +114,12 @@ def test_mul_forward_uses_c_kernel():
     try:
         x = Tensor([[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]])
         b = Tensor([10.0, 20.0, 30.0])
-        _ = x * 2.0           # scalar: rows=6, cols=1
+        _ = x * 2.0           # scalar: scalar_op_c, not broadcast_op
         _ = x * b             # broadcast: rows=2, cols=3
         _ = b * x             # reversed: rows=2, cols=3, operands swapped
     finally:
         tensor_mod._broadcast_op_c = real
-    assert calls == [(6, 1, 2, [1.0], [2.0]),
-                     (2, 3, 2, [1.0], [10.0]),
+    assert calls == [(2, 3, 2, [1.0], [10.0]),
                      (2, 3, 2, [1.0], [10.0])], \
         f"broadcast_op calls wrong: {calls}"
     print("test_mul_forward_uses_c_kernel OK")
@@ -196,6 +198,161 @@ def test_mul_toggle_between_forward_and_backward():
     print("test_mul_toggle_between_forward_and_backward OK")
 
 
+# -- scalar_op kernel: s stays a double (slice 3 fix) ---------------------
+
+def test_c_scalar_op_matches():
+    # The kernel must match the Python list comps EXACTLY (==, not a
+    # tolerance) — including for non-exact scalars such as 1/sqrt(8)
+    # and 0.1, where rounding s to float32 first would differ by
+    # 1 ulp. All three ops, several sizes, zero size included.
+    import math
+    from darklearn import darkcore as dc
+    if not dc.C_AVAILABLE:
+        print("SKIP test_c_scalar_op_matches (C core not built)")
+        return
+    for s in (1.0 / math.sqrt(8), 0.1, -2.5, 1e-3, 0.0, 3.0):
+        for n in (0, 1, 5, 128, 3072):
+            vals = [0.25 * (i % 7) - 1.0 for i in range(n)]
+            arr = array("f", vals)
+            for op, fn in ((0, lambda x: x + s),
+                           (1, lambda x: x - s),
+                           (2, lambda x: x * s)):
+                got = list(dc.scalar_op_c(arr, s, n, op))
+                want = [float(fn(v)) for v in vals]
+                # float32 rounding of the double result, exactly as
+                # array("f", ...) does it in the Python path.
+                want = list(array("f", want))
+                assert got == want, \
+                    f"scalar_op s={s} n={n} op={op} differs"
+    print("test_c_scalar_op_matches OK")
+
+
+def test_scalar_forward_uses_scalar_op():
+    # Scalar add/sub/mul forwards call scalar_op_c (op 0/1/2);
+    # scalar - tensor (rsub) keeps the Python path — the kernel
+    # cannot express s - x.
+    from darklearn import darkcore as dc
+    if not dc.C_AVAILABLE:
+        print("SKIP test_scalar_forward_uses_scalar_op (C core not built)")
+        return
+    calls = []
+    real = tensor_mod._scalar_op_c
+
+    def spy(x, s, n, op):
+        calls.append((s, n, op))
+        return real(x, s, n, op)
+
+    tensor_mod._scalar_op_c = spy
+    try:
+        x = Tensor([1.0, 2.0, 3.0])
+        _ = x + 0.5
+        _ = x - 0.5
+        _ = x * 0.5
+        _ = 2.0 - x  # rsub: Python path, no call
+    finally:
+        tensor_mod._scalar_op_c = real
+    assert calls == [(0.5, 3, 0), (0.5, 3, 1), (0.5, 3, 2)], \
+        f"scalar_op calls wrong: {calls}"
+    print("test_scalar_forward_uses_scalar_op OK")
+
+
+def test_scalar_forward_parity_nonexact():
+    # Regression test for the Day 28 train_tiny_lm move: with a
+    # non-exact scalar (SDPA's 1/sqrt(8)) the C forward must give
+    # the same values AND grads as the Python path, exactly —
+    # the broadcast_op reuse rounded s to float32 and differed
+    # by 1 ulp, moving epoch 1 from 10.1170 to 10.1171.
+    import math
+    old = tensor_mod._C_AVAILABLE
+    try:
+        s = 1.0 / math.sqrt(8)
+        results = {}
+        for use_c in (True, False):
+            tensor_mod._C_AVAILABLE = use_c and old
+            x = Tensor([1.0, -2.0, 0.5, 3.25], shape=(2, 2),
+                       requires_grad=True)
+            y = (x * s).sum() + (x + s).sum() + (x - s).sum()
+            y.backward()
+            results[use_c] = (list(x.grad._data), y.item())
+        assert results[True][0] == results[False][0], \
+            f"scalar grads differ: {results[True][0]} vs {results[False][0]}"
+        assert results[True][1] == results[False][1]
+    finally:
+        tensor_mod._C_AVAILABLE = old
+    print("test_scalar_forward_parity_nonexact OK")
+
+
+# -- iterative topo build (slice 4) ----------------------------------------
+
+def test_build_deep_chain_no_recursion():
+    # A 2,000-node chain: the recursive build hit Python's recursion
+    # limit; the iterative build must complete it and give the right
+    # grad (each +1.0 link passes the grad through unchanged).
+    x = Tensor([2.0], shape=(1,), requires_grad=True)
+    y = x
+    for _ in range(2000):
+        y = y + 1.0
+    y.sum().backward()
+    _close(list(x.grad._data), [1.0])
+    print("test_build_deep_chain_no_recursion OK")
+
+
+def test_build_fanout_grads():
+    # Shared parents + fan-out: a is used by c and d, b by c and e —
+    # the topo order must accumulate every path exactly once.
+    a = Tensor([2.0, 3.0], shape=(2,), requires_grad=True)
+    b = Tensor([5.0, 7.0], shape=(2,), requires_grad=True)
+    c = a * b          # grad_a += b, grad_b += a
+    d = a * 3.0        # grad_a += 3
+    e = b + 1.0        # grad_b += 1
+    loss = (c.sum() + d.sum() + e.sum())
+    loss.backward()
+    # a: b + 3 = [8, 10]; b: a + 1 = [3, 4]
+    _close(list(a.grad._data), [8.0, 10.0])
+    _close(list(b.grad._data), [3.0, 4.0])
+    print("test_build_fanout_grads OK")
+
+
+def test_build_order_matches_recursive():
+    # The iterative build must visit nodes in the same post-order as
+    # the old recursive build (parents before children, parents in
+    # order) — otherwise the grad-accumulation order, and therefore
+    # the last-ulp rounding on shared grads, could move. Compare
+    # against a local copy of the old recursive algorithm on a
+    # fan-out graph.
+    a = Tensor([1.0, 2.0], shape=(2,), requires_grad=True)
+    b = Tensor([3.0, 4.0], shape=(2,), requires_grad=True)
+    c = a + b
+    d = c * a
+    e = d + b
+    loss = e.sum()
+
+    def recursive_build(node, topo, visited):
+        if id(node) in visited:
+            return
+        visited.add(id(node))
+        for p in node._prev:
+            recursive_build(p, topo, visited)
+        topo.append(node)
+
+    topo_rec = []
+    recursive_build(loss, topo_rec, set())
+
+    # The library's order: recover it by running backward with a
+    # probe — each node's _backward runs in reversed(topo) order,
+    # so recording the call order and reversing it gives topo.
+    # (The tensors are local to this test, so no restore is needed.)
+    order = []
+    for node in (loss, e, d, c, b, a):
+        orig = node._backward
+        node._backward = (lambda o=orig, n=node: (order.append(n), o())[1])
+    loss.backward()
+    topo_lib = list(reversed(order))
+    assert [id(n) for n in topo_lib] == [id(n) for n in topo_rec], \
+        "iterative topo order differs from recursive"
+    print("test_build_order_matches_recursive OK")
+
+
 def test_mul_zero_size():
     # Empty tensors: scalar mul and broadcast mul must not crash
     # on either path (the C kernel gets rows=0).
@@ -221,4 +378,10 @@ if __name__ == "__main__":
     test_mul_forward_parity_and_gradcheck()
     test_mul_toggle_between_forward_and_backward()
     test_mul_zero_size()
+    test_c_scalar_op_matches()
+    test_scalar_forward_uses_scalar_op()
+    test_scalar_forward_parity_nonexact()
+    test_build_deep_chain_no_recursion()
+    test_build_fanout_grads()
+    test_build_order_matches_recursive()
     print("day28 tests OK")
