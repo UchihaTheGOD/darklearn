@@ -1250,6 +1250,81 @@ darkcore_narrow_grad(PyObject *self, PyObject *args)
     return out;
 }
 
+/* --- narrow scatter, in place ----------------------------------------- */
+/* narrow_scatter_into(dst, g, rows, cols, dim, start, length) -> None
+ * The Day 28 version of ``narrow_grad``: instead of allocating a
+ * bytes object and returning it (the caller then pays an
+ * ``array.frombytes`` copy — the Day 27 profile put the
+ * ``narrow_grad_c`` wrapper's own time at 0.050s over 6,432 calls
+ * per epoch, and the isolated probe measured the wrapper 0.4–1.1
+ * us/call over the raw C call), it writes into ``dst`` — a writable
+ * float32 buffer of ``rows * cols`` the caller owns. ``dst`` is
+ * zeroed here first (a C memset), then ``g`` is scattered into the
+ * sliced block, exactly the ``narrow_grad`` loops. Same plain
+ * float32 copies, so the result is bit-identical to
+ * ``narrow_grad`` and to the Python scatter. The block must fit
+ * (start+length <= rows for dim 0, <= cols for dim 1); ``dst``
+ * must hold rows*cols float32 elements.
+ */
+static PyObject *
+darkcore_narrow_scatter_into(PyObject *self, PyObject *args)
+{
+    PyObject *dst_obj, *g_obj;
+    Py_ssize_t rows, cols, start, length;
+    long dim;
+    if (!PyArg_ParseTuple(args, "OOnnlnn", &dst_obj, &g_obj, &rows,
+                          &cols, &dim, &start, &length))
+        return NULL;
+    if (rows < 0 || cols < 0 || start < 0 || length < 0) {
+        PyErr_SetString(PyExc_ValueError,
+                        "rows, cols, start and length must be >= 0");
+        return NULL;
+    }
+    if (dim < 0 || dim > 1) {
+        PyErr_SetString(PyExc_ValueError, "dim must be 0 or 1");
+        return NULL;
+    }
+    if ((dim == 0 && start + length > rows) ||
+        (dim == 1 && start + length > cols)) {
+        PyErr_SetString(PyExc_ValueError,
+                        "narrow block does not fit the parent shape");
+        return NULL;
+    }
+
+    Py_buffer dst_buf, g_buf;
+    if (PyObject_GetBuffer(dst_obj, &dst_buf, PyBUF_WRITABLE) < 0)
+        return NULL;
+    if (get_float_buffer(g_obj, &g_buf, "g") < 0) {
+        PyBuffer_Release(&dst_buf);
+        return NULL;
+    }
+    Py_ssize_t need = (dim == 0) ? length * cols : rows * length;
+    if (check_len(&g_buf, need, "g") < 0 ||
+        check_len(&dst_buf, rows * cols, "dst") < 0) {
+        PyBuffer_Release(&dst_buf);
+        PyBuffer_Release(&g_buf);
+        return NULL;
+    }
+
+    float *g = (float *)g_buf.buf;
+    float *o = (float *)dst_buf.buf;
+    memset(o, 0, (size_t)(rows * cols * sizeof(float)));
+
+    if (dim == 0) {
+        for (Py_ssize_t r = 0; r < length; r++)
+            for (Py_ssize_t c = 0; c < cols; c++)
+                o[(start + r) * cols + c] = g[r * cols + c];
+    } else {
+        for (Py_ssize_t r = 0; r < rows; r++)
+            for (Py_ssize_t c = 0; c < length; c++)
+                o[r * cols + start + c] = g[r * length + c];
+    }
+
+    PyBuffer_Release(&dst_buf);
+    PyBuffer_Release(&g_buf);
+    Py_RETURN_NONE;
+}
+
 /* --- narrow forward --------------------------------------------------- */
 /* narrow_fwd(x, rows, cols, dim, start, length) -> bytes
  * The block a ``Tensor.narrow`` forward slices out: rows
@@ -2170,6 +2245,10 @@ static PyMethodDef DarkcoreMethods[] = {
      "the upstream grad scattered into the sliced block of a "
      "zeroed (rows, cols) buffer (dim 0 row block, dim 1 "
      "column block)."},
+    {"narrow_scatter_into", darkcore_narrow_scatter_into, METH_VARARGS,
+     "narrow_scatter_into(dst, g, rows, cols, dim, start, length) "
+     "-> None: zero dst, then scatter g into its sliced block "
+     "in place (the bytes-free form of narrow_grad)."},
     {"tanh_fwd", darkcore_tanh_fwd, METH_VARARGS,
      "tanh_fwd(x, n) -> bytes: elementwise tanh in one call."},
     {"tanh_grads", darkcore_tanh_grads, METH_VARARGS,

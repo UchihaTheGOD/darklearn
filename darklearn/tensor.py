@@ -44,6 +44,7 @@ try:
     from .darkcore import softmax_grads_c as _softmax_grads_c
     from .darkcore import softmax_fwd_c as _softmax_fwd_c
     from .darkcore import narrow_grad_c as _narrow_grad_c
+    from .darkcore import narrow_scatter_into_c as _narrow_scatter_into_c
     from .darkcore import narrow_fwd_c as _narrow_fwd_c
     from .darkcore import accum_into_c as _accum_into_c
     from .darkcore import sum_all_c as _sum_all_c
@@ -66,6 +67,7 @@ except Exception:  # pragma: no cover - C core missing / old build
     _softmax_grads_c = None
     _softmax_fwd_c = None
     _narrow_grad_c = None
+    _narrow_scatter_into_c = None
     _narrow_fwd_c = None
     _accum_into_c = None
     _sum_all_c = None
@@ -1605,15 +1607,19 @@ class Tensor:
             def _bw1():
                 if out.grad is not None and self.requires_grad:
                     if _C_AVAILABLE:
-                        # Day 25: one C call for the scatter — the
-                        # index loops are the backward's top sink
-                        # (0.214s cumulative over 6,432 calls per
-                        # tiny-LM epoch). A plain copy, so the C
-                        # array is bit-identical to the Python
-                        # scatter; it is fresh, so _accum may take
-                        # ownership of it (Day 14 rule).
-                        g_arr = _narrow_grad_c(
-                            out.grad._data, 1, self.numel, 1, start, length)
+                        # Day 28: the scatter writes into the
+                        # caller's zeroed array in place — no bytes
+                        # object allocated, no frombytes copy (the
+                        # wrapper's 0.4–1.1 us/call of own time,
+                        # Day 28 probe). The Day 25 kernel's loops
+                        # are unchanged, so the array is bit-
+                        # identical to the old path; it is fresh,
+                        # so _accum may take ownership of it
+                        # (Day 14 rule).
+                        g_arr = array("f", bytes(4 * self.numel))
+                        _narrow_scatter_into_c(
+                            g_arr, out.grad._data, 1, self.numel, 1,
+                            start, length)
                         self._accum(Tensor._from_raw(g_arr, self.shape))
                         return
                     # Day 22: the grad array is built directly and
@@ -1662,10 +1668,13 @@ class Tensor:
             def _bw2():
                 if out.grad is not None and self.requires_grad:
                     if _C_AVAILABLE:
-                        # Day 25: same C scatter as _bw1 (see above)
-                        # — one call for the row or column block.
-                        g_arr = _narrow_grad_c(
-                            out.grad._data, rows, cols, dim, start, length)
+                        # Day 28: same in-place scatter as _bw1
+                        # (see above) — one call for the row or
+                        # column block, no bytes + frombytes.
+                        g_arr = array("f", bytes(4 * self.numel))
+                        _narrow_scatter_into_c(
+                            g_arr, out.grad._data, rows, cols, dim,
+                            start, length)
                         self._accum(Tensor._from_raw(g_arr, self.shape))
                         return
                     # Day 22: same _from_raw treatment as _bw1 (the

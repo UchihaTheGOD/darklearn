@@ -282,6 +282,92 @@ def test_scalar_forward_parity_nonexact():
     print("test_scalar_forward_parity_nonexact OK")
 
 
+# -- in-place narrow scatter (slice 5) -------------------------------------
+
+def test_c_narrow_scatter_into_matches():
+    # The into-kernel must match narrow_grad_c AND the Python
+    # scatter exactly, in both dims, the 1-d case, and zero size.
+    # The kernel zeroes dst itself, so a dirty dst must come out
+    # clean outside the block too.
+    from darklearn import darkcore as dc
+    if not dc.C_AVAILABLE:
+        print("SKIP test_c_narrow_scatter_into_matches (C core not built)")
+        return
+    cases = [
+        (1, 5, 1, 1, 3), (1, 5, 1, 0, 5), (1, 5, 1, 0, 0),
+        (4, 3, 0, 1, 2), (4, 3, 1, 0, 2), (2, 4, 1, 2, 2),
+        (3, 3, 0, 0, 3), (1, 1, 1, 0, 1),
+    ]
+    for rows, cols, dim, start, length in cases:
+        n_g = length * cols if dim == 0 else rows * length
+        g = array("f", [0.25 * (i % 7) - 1.0 for i in range(n_g)])
+        want = list(dc.narrow_grad_c(g, rows, cols, dim, start, length))
+        dst = array("f", [9.0] * (rows * cols))
+        dc.narrow_scatter_into_c(dst, g, rows, cols, dim, start, length)
+        assert list(dst) == want, \
+            f"scatter_into rows={rows} cols={cols} dim={dim} " \
+            f"start={start} length={length} differs"
+    print("test_c_narrow_scatter_into_matches OK")
+
+
+def test_narrow_backward_uses_scatter_into():
+    # Both _bw1 (1-d) and _bw2 (2-d) call scatter_into once per
+    # backward, and the grad equals the Python scatter.
+    from darklearn import darkcore as dc
+    if not dc.C_AVAILABLE:
+        print("SKIP test_narrow_backward_uses_scatter_into "
+              "(C core not built)")
+        return
+    calls = []
+    real = tensor_mod._narrow_scatter_into_c
+
+    def spy(dst, g, rows, cols, dim, start, length):
+        calls.append((rows, cols, dim, start, length))
+        return real(dst, g, rows, cols, dim, start, length)
+
+    tensor_mod._narrow_scatter_into_c = spy
+    try:
+        x = Tensor([[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]], requires_grad=True)
+        y = x.narrow(0, 1, 1).sum()
+        y.backward()
+        x2 = Tensor([1.0, 2.0, 3.0], requires_grad=True)
+        y2 = x2.narrow(0, 1, 2).sum()
+        y2.backward()
+    finally:
+        tensor_mod._narrow_scatter_into_c = real
+    assert calls == [(2, 3, 0, 1, 1), (1, 3, 1, 1, 2)], \
+        f"scatter_into calls wrong: {calls}"
+    assert list(x.grad._data) == [0.0, 0.0, 0.0, 1.0, 1.0, 1.0]
+    assert list(x2.grad._data) == [0.0, 1.0, 1.0]
+    print("test_narrow_backward_uses_scatter_into OK")
+
+
+def test_narrow_scatter_into_bit_identical():
+    # C vs Python narrow backward, grads exactly equal in both
+    # dims and the 1-d case.
+    old = tensor_mod._C_AVAILABLE
+    try:
+        for shape, dim, start, length in (((6,), 0, 2, 3),
+                                           ((4, 3), 0, 1, 2),
+                                           ((4, 3), 1, 0, 2)):
+            results = {}
+            for use_c in (True, False):
+                tensor_mod._C_AVAILABLE = use_c and old
+                x = Tensor([0.5 * (i % 5) - 1.0
+                            for i in range(6 if len(shape) == 1
+                                           else 12)],
+                           shape=shape, requires_grad=True)
+                y = x.narrow(dim, start, length).sum()
+                y.backward()
+                results[use_c] = list(x.grad._data)
+            assert results[True] == results[False], \
+                f"narrow grads differ {shape} dim={dim}: " \
+                f"{results[True]} vs {results[False]}"
+    finally:
+        tensor_mod._C_AVAILABLE = old
+    print("test_narrow_scatter_into_bit_identical OK")
+
+
 # -- iterative topo build (slice 4) ----------------------------------------
 
 def test_build_deep_chain_no_recursion():
@@ -381,6 +467,9 @@ if __name__ == "__main__":
     test_c_scalar_op_matches()
     test_scalar_forward_uses_scalar_op()
     test_scalar_forward_parity_nonexact()
+    test_c_narrow_scatter_into_matches()
+    test_narrow_backward_uses_scatter_into()
+    test_narrow_scatter_into_bit_identical()
     test_build_deep_chain_no_recursion()
     test_build_fanout_grads()
     test_build_order_matches_recursive()

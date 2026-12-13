@@ -604,6 +604,33 @@ def narrow_grad_c(g, rows: int, cols: int, dim: int, start: int,
     return out
 
 
+def narrow_scatter_into_c(dst, g, rows: int, cols: int, dim: int,
+                          start: int, length: int):
+    """The narrow grad scatter, in place.
+
+    ``dst`` is a writable ``array('f')`` of ``rows * cols`` the
+    caller owns (``Tensor.narrow._bw`` allocates it zeroed); ``g``
+    is the upstream grad of the narrowed output, flat row-major.
+    The kernel zeroes ``dst`` and scatters ``g`` into the sliced
+    block — rows ``start..start+length`` for ``dim`` 0, columns
+    ``start..start+length`` of each row for ``dim`` 1; the 1-d case
+    is ``rows=1, cols=numel, dim=1``. One Python->C crossing, no
+    bytes object allocated and no ``frombytes`` copy — the Day 28
+    answer to the ``narrow_grad_c`` wrapper's 0.4–1.1 us/call of
+    own time over the raw C call. Plain float32 copies, so the
+    result is bit-identical to ``narrow_grad_c`` and to the Python
+    scatter. Returns None. Raises if C is unavailable, or if the
+    block does not fit the parent shape.
+    """
+    if not C_AVAILABLE:
+        raise RuntimeError("C core not built — run scripts/build_c.py, "
+                           "or use the pure-Python narrow backward "
+                           "instead")
+    if dim not in (0, 1):
+        raise ValueError(f"narrow grad dim must be 0 or 1, got {dim}")
+    _C.narrow_scatter_into(dst, g, rows, cols, dim, start, length)
+
+
 def narrow_fwd_c(x, rows: int, cols: int, dim: int, start: int,
                  length: int):
     """The narrow forward slice via the C core.
@@ -2005,7 +2032,7 @@ __all__ = [
     "gelu_grads_c", "gelu_fwd_c",
     "layer_norm_fwd_c", "layer_norm_grads_c",
     "softmax_grads_c", "softmax_fwd_c",
-    "narrow_grad_c",
+    "narrow_grad_c", "narrow_scatter_into_c",
     "tanh_fwd_c", "tanh_grads_c",
     "reduce_rows_c",
     "broadcast_op_c", "scalar_grad_c", "scalar_op_c",
