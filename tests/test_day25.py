@@ -282,18 +282,20 @@ def test_c_narrow_grad_matches():
 
 
 def test_narrow_backward_uses_c_kernel():
-    # The narrow backward calls narrow_grad_c once per call when
-    # the C core is built; the stored grad is a _from_raw Tensor.
-    # Grads agree with the Python path on all three cases, and the
-    # 1-d-reshaped case gradchecks.
+    # The narrow backward calls narrow_scatter_into_c once per
+    # call when the C core is built (Day 28: the scatter writes
+    # into the caller's zeroed array instead of narrow_grad_c
+    # allocating a bytes object + frombytes); the stored grad is
+    # a _from_raw Tensor. Grads agree with the Python path on
+    # all three cases, and the 1-d-reshaped case gradchecks.
     calls = []
-    orig = tensor_mod._narrow_grad_c
+    orig = tensor_mod._narrow_scatter_into_c
 
-    def spy(g, rows, cols, dim, start, length):
+    def spy(dst, g, rows, cols, dim, start, length):
         calls.append((rows, cols, dim, start, length))
-        return orig(g, rows, cols, dim, start, length)
+        return orig(dst, g, rows, cols, dim, start, length)
 
-    tensor_mod._narrow_grad_c = spy
+    tensor_mod._narrow_scatter_into_c = spy
     try:
         a = Tensor([[1.0, 2.0, 3.0, 4.0], [5.0, 6.0, 7.0, 8.0]],
                    requires_grad=True)
@@ -313,7 +315,7 @@ def test_narrow_backward_uses_c_kernel():
         assert calls == [(3, 2, 0, 1, 2)], f"dim=0 kernel calls: {calls}"
         grad2_c = _flat(c.grad)
     finally:
-        tensor_mod._narrow_grad_c = orig
+        tensor_mod._narrow_scatter_into_c = orig
 
     tensor_mod._C_AVAILABLE = False
     try:

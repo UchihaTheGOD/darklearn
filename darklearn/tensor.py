@@ -43,7 +43,6 @@ try:
     from .darkcore import layer_norm_grads_c as _layer_norm_grads_c
     from .darkcore import softmax_grads_c as _softmax_grads_c
     from .darkcore import softmax_fwd_c as _softmax_fwd_c
-    from .darkcore import narrow_grad_c as _narrow_grad_c
     from .darkcore import narrow_scatter_into_c as _narrow_scatter_into_c
     from .darkcore import narrow_fwd_c as _narrow_fwd_c
     from .darkcore import accum_into_c as _accum_into_c
@@ -66,7 +65,6 @@ except Exception:  # pragma: no cover - C core missing / old build
     _layer_norm_grads_c = None
     _softmax_grads_c = None
     _softmax_fwd_c = None
-    _narrow_grad_c = None
     _narrow_scatter_into_c = None
     _narrow_fwd_c = None
     _accum_into_c = None
