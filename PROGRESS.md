@@ -4072,3 +4072,231 @@ C GELU grads, forward profile)
    forward's share moved.
 6. Write Day 28 entry in this file. Keep each slice to its
    own small commit.
+
+## Day 28 — 2026-12-13 — v0.1.0-day28 (Month 6 — forward machinery: _new ownership, C mul forward, scalar_op fix, in-place narrow scatter, iterative build)
+
+### Built
+- Profile script `examples/profile_forward_machinery.py`
+  (slice 1): `_new` call counts by site (33,015/epoch, add
+  11,607, matmul_t 6,030), `__mul__` forward by case
+  (broadcast 68.43 ms, scalar 19.92 ms, same-shape 7.80 ms),
+  topo `build` profile (63,516 calls, 0.073s own), the
+  `narrow_grad_c` wrapper vs raw C call (0.4–1.1 us/call —
+  Day 27's "0.050s own" was cProfile inflation), and
+  `_new(list)` vs `_new_raw(array)` isolated (5.8 vs 1.1 us).
+- `Tensor._new` takes ownership of fresh arrays (slice 2):
+  array arguments to `_new` go straight to `_new_raw`
+  instead of through `__init__` (which copied the array);
+  list arguments still copy (the caller may reuse them).
+  Verified by grep that every array argument is a fresh
+  C-kernel result; the other `._new(` hits are `Tape._new`,
+  a different method.
+- C `__mul__` forward (slice 3): broadcast (m,n)*(n,) and
+  reversed (n,)*(m,n) via `_broadcast_op_c`; scalar mul via
+  the broadcast kernel at first (rows=n, cols=1);
+  `_broadcast_add` skipped on the C paths; the Python
+  backward computes its expansion lists lazily (toggle-safe).
+  `examples/bench_backward.py` docstrings updated for the
+  mul sections.
+- Scalar-op fix (slice 3b, the day's real bug — see below):
+  new C kernel `scalar_op` (`darklearn/_darkcore.c`) taking
+  `s` as a double (parse `"Odnl"`, mirroring `scalar_grad`),
+  op 0=add / 1=sub / 2=mul, computed in double and stored
+  float32 — matching the Python list comps exactly.
+  Python wrapper `scalar_op_c` in `darklearn/darkcore.py`
+  (same shape as `scalar_grad_c`); wired into the scalar
+  `__mul__` / `__add__` / `__sub__` forwards. Division is
+  not an op (Python raises ZeroDivisionError, C would return
+  inf); `s - a` keeps the Python path. `broadcast_op_c`'s
+  docstring corrected — it matches the list comps only for
+  float32 tensor operands, not for a scalar operand. The
+  tape needs no fix: it wraps scalars into 0-d float32
+  tensors first, so both its paths read the same value.
+- In-place narrow scatter (slice 5): new C kernel
+  `narrow_scatter_into` (`dst` writable buffer, pattern from
+  `darkcore_accum`) + wrapper `narrow_scatter_into_c`;
+  `narrow._bw1` / `_bw2` now scatter into the caller's
+  zeroed array instead of allocating a bytes object and
+  copying it back with `frombytes`. Same loops as
+  `narrow_grad`, plain float32 copies, bit-identical.
+- Iterative topo `build` (slice 4): `Tensor.backward`'s
+  recursive graph walk is an explicit `(node, done)` marker
+  stack; parents pushed reversed so pop order matches
+  recursion exactly. Grads and topo order verified identical
+  to the recursive version.
+- README "Performance" updated to the Day 28 numbers.
+  `__version__` bumped to `0.1.0-day28`; two new wrappers
+  exported (`scalar_op_c`, `narrow_scatter_into_c`).
+- `tests/test_day28.py`: 16 new tests.
+
+### Measured results (2026-12-13, Python 3.12.3, gcc 13.3, local VM)
+- **Profile** (`profile_forward_machinery.py`): `__mul__`
+  forward 96.16 -> **24.71 ms/epoch** (broadcast 68.43 ->
+  10.22 ms, scalar 19.92 -> 10.77 ms, same-shape 7.80 ->
+  3.73 ms); `_new(list,128)` 5.8 us vs `_new_raw(same
+  array)` 1.1 us isolated.
+- **`_new` ownership** (isolated): `_new` on a fresh array
+  6.0 -> **1.5 us/call** (n=128), 80.8 -> **2.2 us/call**
+  (n=3072).
+- **Mul benches** (`bench_backward.py`): broadcast mul
+  fwd+bwd **3.78–7.46x** (Day 27: 4.24–7.89x), scalar mul
+  **0.91–2.65x** (Day 27: 2.31–2.64x — the (32,32) 0.91x
+  cell is VM noise at ~0.4 ms absolute); narrow fwd+bwd
+  **1.40–4.50x**; clip + Adam step **42.97x**.
+- **Re-profile, tiny-LM epoch** (`profile_forward.py`):
+  full epoch **1.20s**; `profile_train_step.py`: forward
+  **0.76s (63.3%)**, backward+clip+step **0.44s**, epoch
+  **1.21s**; `profile_backward.py`: epoch **1.40s**. The
+  absolutes are up from Day 27's 1.05s because the shared
+  VM ran slower today (the same run read 1.28–1.40s) — the
+  phase split is the comparable number. Forward's top sink
+  is still `_new` machinery; backward's is still the
+  topo-sort `build`, then `matmul_t._bw` and `narrow._bw2`.
+- **Audit** (`audit_tensor_churn.py`): **8,799**
+  `Tensor.__init__` calls (was 37,290 — `_new` ownership
+  removed 28,491), `_new` graph nodes unchanged at 33,066,
+  detach 51, `_flatten` 504. The remaining top sites are
+  SDPA 1,608, getitem 804, CrossEntropyLoss 804, sub 804,
+  sum 804 — the ops that still build through `__init__`.
+- **Iterative build** (probes `~/workspace/day28_probe_build.py`,
+  `day28_probe_build2.py`): grads identical across builds,
+  iterative 1.3734 ms vs recursive 1.5814 ms on a ~1,000-node
+  backward (**1.15x**); topo orders match by op label at
+  n_iter 1–10; a 2,000-node chain no longer hits
+  RecursionError.
+- **Tape** (`profile_tape_block.py`): **3.30 ms/step**
+  (forward 1.28, backward 1.52 — the absolute moved with
+  the slower VM; the ratio is the comparable number).
+  `bench_tape_transformer.py`: Tensor 1.31 ms/step, tape
+  3.00 — ratio **2.28x** (Day 27: 1.80x), gap 0.0000. MLP
+  benches: shallow **1.26x**, deep **1.37x** (Day 27:
+  1.11x / 1.18x). The tape fell further behind because Day
+  28 optimised Tensor's forward machinery with no tape-side
+  change.
+
+### Test results (2026-12-13, Python 3.12.3, local VM)
+- `python3 tests/test_day28.py` — **16/16 PASS**:
+  `test_new_takes_ownership_of_fresh_array`,
+  `test_new_list_still_copies`,
+  `test_new_array_grads_parity_and_gradcheck`,
+  `test_mul_forward_uses_c_kernel`,
+  `test_mul_forward_parity_and_gradcheck`,
+  `test_mul_toggle_between_forward_and_backward`,
+  `test_mul_zero_size`, `test_c_scalar_op_matches`,
+  `test_scalar_forward_uses_scalar_op`,
+  `test_scalar_forward_parity_nonexact`,
+  `test_c_narrow_scatter_into_matches`,
+  `test_narrow_backward_uses_scatter_into`,
+  `test_narrow_scatter_into_bit_identical`,
+  `test_build_deep_chain_no_recursion`,
+  `test_build_fanout_grads`,
+  `test_build_order_matches_recursive`
+- Full suite: **247/247 PASS** (Day 27's 231 + Day 28's 16;
+  every `tests/test_*.py` run individually, all green —
+  after the Day 25 spy-test fix below)
+- `python3 examples/train_mlp.py` — **loss 0.3624 -> 0.0000**
+  (unchanged)
+- `python3 examples/tiny_gpt.py` — **loss 11.2851 -> 0.0001**
+  (unchanged)
+- `python3 examples/generate_text.py` — **greedy reproduces
+  the sentence** (unchanged)
+- `python3 examples/train_tiny_lm.py` — **train 10.1170 ->
+  0.4000 in 12 epochs, val perplexity 1.00, checkpoint meta
+  identical to Days 25–27** — the trajectory is restored
+  bit-identical after the scalar-op fix (see below)
+- `python3 examples/bench_backward.py` — **broadcast mul
+  3.78–7.46x, scalar mul 0.91–2.65x, narrow fwd+bwd
+  1.40–4.50x, clip+Adam 42.97x** (see above)
+- `python3 examples/profile_forward.py` — **epoch 1.20s**
+- `python3 examples/profile_backward.py` — **epoch 1.40s**
+- `python3 examples/profile_train_step.py` — **epoch 1.21s,
+  forward 63.3%, backward+clip+step 36.7%**
+- `python3 examples/profile_forward_machinery.py` — **mul
+  forward 24.71 ms/epoch**
+- `python3 examples/audit_tensor_churn.py` — **8,799
+  constructions** (was 37,290)
+- `python3 examples/profile_tape_block.py` — **3.30 ms/step**
+- `python3 examples/bench_tape_transformer.py` — **tape
+  2.28x, gap 0.0000**; `bench_tape_vs_tensor.py` — **shallow
+  1.26x, deep 1.37x**
+
+### Honest notes
+- **A real 1-ulp bug, caught by the trajectory.** After
+  slices 2–4, `train_tiny_lm.py` moved from 10.1170 ->
+  0.4000 in 12 epochs to 10.1171 -> 2.0903 in 17. The
+  bisection probes (`~/workspace/day28_probe_tinytlm.py`,
+  `day28_probe_stages.py`, `day28_probe_kernels.py`) pinned
+  it: the recursive backward was innocent (grads max diff
+  0.0), the C backward kernels were innocent (0/200
+  differing), and the diff sat in the SDPA scores — `q @
+  k.T * (1/sqrt(8))`, where the scalar is not exactly
+  representable in float32. Slice 3's first version had
+  routed scalar mul through `broadcast_op_c`, which reads
+  the scalar from a float32 buffer. The fix (`scalar_op`,
+  `s` as a double) restores the trajectory bit-identical,
+  and the one-batch probe is now 0.000e+00 across C,
+  recursive-build and pure-Python. The Day 25 bit-identity
+  standard is what caught this — a 1-ulp forward difference
+  is a bug here, not noise.
+- **The VM ran slower today.** Epoch absolutes (1.20–1.40s
+  vs Day 27's 1.05s) and the tape block (3.30 vs 2.26
+  ms/step) both moved up together; the phase splits and the
+  tape/Tensor ratios are the numbers that compare. The
+  `_new` and mul wins are real (isolated A/B + the audit
+  count), the epoch absolute is not a regression.
+- **Tape assessment (Day 28 task 4, unchanged):** single-op
+  C kernels are exhausted as a tape lever. Day 28 widened
+  the gap (2.28x) by optimising Tensor's forward with no
+  tape-side change. A fused block forward / fewer records
+  is still the only real lever, and it is a bigger design
+  change than a daily slice — the Tensor engine is the fast
+  path; the tape stays the correctness/reference engine
+  unless that design work is chosen deliberately.
+- Commit numbering drifted again (slices pushed as (1/6),
+  (2/6), then the scalar-op fix made it 7, the spy-test fix
+  made it 8). The commits themselves are in order; only
+  the denominators in the early messages are stale.
+
+### Bugs fixed during Day 28
+1. Real bug (caught by the `train_tiny_lm` trajectory, fixed
+   same day): scalar mul/add/sub forwards routed through
+   `broadcast_op_c` rounded a non-exact Python scalar to
+   float32 first, differing by 1 ulp from the Python list
+   comps (SDPA's `1/sqrt(8)`). New `scalar_op` kernel takes
+   `s` as a double; pinned by
+   `test_scalar_forward_parity_nonexact` (exact equality at
+   s = 1/sqrt(8)) and `test_c_scalar_op_matches`.
+2. Test-code slip (caught by the full suite, fixed same
+   day): `test_mul_forward_uses_c_kernel` (Day 28) expected
+   the scalar mul to call `broadcast_op_c` — the fix moved
+   it to `scalar_op_c`, so the spy expectation was updated
+   to the two broadcast calls only.
+3. Test-code slip (caught by the full suite, fixed same
+   day): `test_narrow_backward_uses_c_kernel` (Day 25)
+   spied on `_narrow_grad_c`, which slice 5 stopped
+   calling — the test now spies on
+   `_narrow_scatter_into_c` with the same grad assertions,
+   and the dead `_narrow_grad_c` import was removed from
+   `tensor.py` (the kernel stays as public darkcore API,
+   tested directly).
+
+### Day 29 — next tasks (Month 6 — optimise, profile-guided)
+1. Forward's remaining top sink is `_new` machinery: profile
+   the remaining 8,799 `__init__` calls by site (SDPA 1,608,
+   getitem 804, CrossEntropyLoss 804, sub 804, sum 804) —
+   can any of those build via `_new_raw`?
+2. Backward's top sink is still the topo-sort `build`
+   (0.094s cumulative) — the iterative version is 1.15x;
+   assess whether the walk itself can skip work (nodes
+   with no grad / no requires_grad).
+3. `__add__` (11,607 calls, 0.155s cumulative) is now the
+   biggest op forward — profile its cases (broadcast add
+   is C; what still runs Python?).
+4. Tape: ratios widened to 2.28x / 1.26x / 1.37x — decide
+   whether the fused-block-forward design work (fewer
+   records per block) is worth starting, or keep the tape
+   as the correctness engine.
+5. Re-profile the tiny-LM epoch after 1–3 and report whether
+   forward's / backward's shares moved.
+6. Write Day 29 entry in this file. Keep each slice to its
+   own small commit.
