@@ -168,9 +168,9 @@ def _time_mul(m, n, reps):
 
     Same-shape elementwise mul — the case the Day 19 C kernel
     (``mul_grads``: G * B and G * A in one call) covers. The
-    (m, n) * (n,) broadcast case keeps the Python path here — it
-    has its own helper below (Day 24), and the reversed
-    (n,) * (m, n) orientation still keeps the Python path.
+    (m, n) * (n,) broadcast case has its own helper below
+    (Day 24), and the reversed (n,) * (m, n) orientation keeps
+    the Python backward path (its forward went C on Day 28).
     """
     a = Tensor.randn((m, n), seed=0, requires_grad=True)
     b = Tensor.randn((m, n), seed=1, requires_grad=True)
@@ -189,9 +189,10 @@ def _time_mul_broadcast(m, n, reps):
 
     Day 24's mul-site profile found 1,608 of the epoch's 2,010
     muls are this case, and the same-shape ``mul_grads`` kernel
-    does not cover them. The C path is one
-    ``mul_grads_broadcast`` call for both grads; the Python path
-    is two list comps over expanded lists plus a row reduction.
+    does not cover them. The C path is one ``broadcast_op`` call
+    for the forward (Day 28) plus one ``mul_grads_broadcast``
+    call for both grads; the Python path is two list comps over
+    expanded lists plus a row reduction.
     """
     a = Tensor.randn((m, n), seed=0, requires_grad=True)
     b = Tensor.randn((n,), seed=1, requires_grad=True)

@@ -368,6 +368,17 @@ class Tensor:
                     self.grad._data[i] += grad._data[i]
 
     def _new(self, flat, shape, parents, op, backward_fn) -> "Tensor":
+        if isinstance(flat, array):
+            # Day 28: a C kernel already returned a fresh array('f')
+            # (every C-kernel wrapper returns one) — take ownership
+            # of it via _new_raw instead of copying it a second time
+            # through __init__ (the Day 27 profile: _new is 0.297s
+            # cumulative over 33,015 calls/epoch, and the isolated
+            # _new(list, 128) is 5.8 us/call vs 1.1 us for _new_raw
+            # on the same array). The caller guarantees the array is
+            # fresh; never pass a live array another Tensor
+            # references (see _from_raw). Lists take the old path.
+            return self._new_raw(flat, shape, parents, op, backward_fn)
         requires = any(getattr(p, "requires_grad", False) for p in parents)
         out = Tensor(flat, shape=shape, requires_grad=requires,
                      _prev=tuple(parents), _op=op)
@@ -553,7 +564,17 @@ class Tensor:
     def __mul__(self, other):
         if _is_scalar(other):
             s = float(other)
-            out_flat = [a * s for a in self._data]
+            if _C_AVAILABLE:
+                # Day 28: scalar mul forward in one C call (rows=n,
+                # cols=1 — the scalar case broadcast_op_c already
+                # documents). The Day 28 profile: scalar mul is
+                # 1,608 calls / 19.92 ms per epoch, all in the list
+                # comp below. Division keeps the Python path (see
+                # __truediv__: C would return inf on div by zero).
+                out_flat = _broadcast_op_c(self._data, array("f", [s]),
+                                           self.numel, 1, 2)
+            else:
+                out_flat = [a * s for a in self._data]
             out = self._new(out_flat, self.shape, (self,), "mul_scalar",
                             lambda: None)
 
@@ -573,19 +594,42 @@ class Tensor:
             out._backward = _bw
             return out
         other = self._as_tensor(other)
-        a_flat, b_flat, shape = self._broadcast_add(other)
         if _C_AVAILABLE and self.shape == other.shape:
-            # Day 23: same-shape mul forward in one C call (rows=1)
-            # — replaces only the zip list comp. The expansion
-            # lists stay: the Python-fallback backward reads them,
-            # and a bench may toggle _C_AVAILABLE off between
-            # forward and backward, so the C forward must not drop
-            # what the fallback needs. The broadcast mul case keeps
-            # the Python forward for the same reason (its backward
-            # reads the expanded lists).
+            # Day 28: same-shape mul forward in one C call (rows=1)
+            # — and the _broadcast_add lists are no longer built
+            # first (they were two throwaway list copies per call).
+            # The C backward below reads the raw arrays, and the
+            # Python fallback computes the lists lazily (see _bw).
             out_flat = _broadcast_op_c(self._data, other._data, 1,
                                        self.numel, 2)
+            shape = self.shape
+        elif (_C_AVAILABLE and len(self.shape) == 2
+                and len(other.shape) == 1
+                and self.shape[1] == other.shape[0]):
+            # Day 28: the (m, n) * (n,) broadcast forward in one C
+            # call — the Day 28 profile made this the top mul cost
+            # (1,608 calls / 68.43 ms per epoch, 71.2% of mul
+            # time): the row-expansion lists + the zip list comp
+            # are gone. The backward already had its C kernel
+            # (Day 24); the Python fallback computes the lists
+            # lazily (see _bw).
+            rows, cols = self.shape
+            out_flat = _broadcast_op_c(self._data, other._data, rows,
+                                       cols, 2)
+            shape = self.shape
+        elif (_C_AVAILABLE and len(other.shape) == 2
+                and len(self.shape) == 1
+                and other.shape[1] == self.shape[0]):
+            # Day 28: the reversed (n,) * (m, n) forward — mul
+            # commutes, so the operands swap into the kernel's
+            # (matrix, row) order. The backward keeps the Python
+            # path (Day 24), which computes its lists lazily.
+            rows, cols = other.shape
+            out_flat = _broadcast_op_c(other._data, self._data, rows,
+                                       cols, 2)
+            shape = other.shape
         else:
+            a_flat, b_flat, shape = self._broadcast_add(other)
             out_flat = [a * b for a, b in zip(a_flat, b_flat)]
         out = self._new(out_flat, shape, (self, other), "mul", lambda: None)
 
@@ -643,6 +687,14 @@ class Tensor:
                     other._accum(self._reduce_grad(gb, other.shape),
                                  _shared=True)
                 return
+            # Day 28: the expansion lists are built here, lazily —
+            # the forward no longer builds them on the C paths, and
+            # a bench may toggle _C_AVAILABLE off between forward
+            # and backward, so the fallback must not assume they
+            # exist. (When C was off at forward time the lists were
+            # built there too; rebuilding them here costs one extra
+            # pass only on the no-C path.)
+            a_flat, b_flat, _ = self._broadcast_add(other)
             if self.requires_grad:
                 # Day 21: same fast constructor as the C path — the
                 # list comp still builds the values, __init__ is skipped.
