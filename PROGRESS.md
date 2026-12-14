@@ -4280,23 +4280,232 @@ C GELU grads, forward profile)
    `tensor.py` (the kernel stays as public darkcore API,
    tested directly).
 
-### Day 29 — next tasks (Month 6 — optimise, profile-guided)
-1. Forward's remaining top sink is `_new` machinery: profile
-   the remaining 8,799 `__init__` calls by site (SDPA 1,608,
-   getitem 804, CrossEntropyLoss 804, sub 804, sum 804) —
-   can any of those build via `_new_raw`?
-2. Backward's top sink is still the topo-sort `build`
-   (0.094s cumulative) — the iterative version is 1.15x;
-   assess whether the walk itself can skip work (nodes
-   with no grad / no requires_grad).
-3. `__add__` (11,607 calls, 0.155s cumulative) is now the
-   biggest op forward — profile its cases (broadcast add
-   is C; what still runs Python?).
-4. Tape: ratios widened to 2.28x / 1.26x / 1.37x — decide
-   whether the fused-block-forward design work (fewer
-   records per block) is worth starting, or keep the tape
-   as the correctness engine.
-5. Re-profile the tiny-LM epoch after 1–3 and report whether
-   forward's / backward's shares moved.
-6. Write Day 29 entry in this file. Keep each slice to its
-   own small commit.
+### Day 30 — next tasks (Month 6 — optimise, profile-guided)
+1. Forward's top sink is still `_new` machinery (0.070s own over
+   33,015 calls + `_new_raw` 0.051s over 39,447): profile what
+   `_new` / `_new_raw` still costs per call now that the array
+   copy is gone — the `any(...)` requires_grad scan, the tuple
+   construction, or the `_backward` assignment?
+2. `__add__` (11,607 calls, 0.202s cumulative) is the biggest op
+   forward — the bias-add case is C and the 0-d case is C now;
+   re-profile its cases and see what still runs Python.
+3. Backward's remaining sinks are small (`_reduce_grad` 0.040s,
+   `matmul_t_grads_c` 0.054s cumulative per epoch): profile the
+   backward phase again and pick the next target, or report that
+   the phase is flat.
+4. Tape: decision recorded Day 29 — no further tape speed work in
+   the daily cadence; revisit only on a deliberate design decision.
+5. Re-profile the tiny-LM epoch after 1–2 and report whether
+   forward's share moved.
+6. Write Day 30 entry in this file. Keep each slice to its own small commit.
+
+## Day 29 — 2026-12-14 — v0.1.0-day29 (Month 6 — the __init__ churn is gone: 8,799 -> 204, C zero-d add/sub, topo skips constants, tape decision)
+
+### Built
+- Profile (`examples/profile_forward_machinery.py`): two new
+  sections — `__add__` / `__sub__` forward by case (same-shape /
+  bias / 0-d-operand / reversed / other, count + time) and
+  `_new` list vs fresh-array by op. The 0-d case is the only
+  Python path left in add/sub: **804 calls / 41.42 ms per epoch
+  (41.2% of add/sub time)** — CrossEntropyLoss's
+  `row - Tensor([m])` and `shifted - log_sum`; bias 6,834 /
+  35.87 ms and same-shape 4,773 / 23.15 ms are already C, and
+  there is no reversed/other case in the epoch. The `_new`
+  list-builders are **4,524 calls/epoch** (sum/sub/getitem 804
+  each, gather_rows/exp/log/neg/reshape 402 each, div_scalar/cat
+  51 each) vs 28,491 already array.
+- `_new_raw` for the remaining list-builders
+  (`darklearn/tensor.py`): `__getitem__` (the 2-d row slice is
+  already a fresh `array('f')` copy — passed straight to `_new`;
+  the 1-d case builds a 1-element array), `sum()` (1-element
+  array), `reshape()` (an array slice copy, never `self._data`
+  itself — `_new_raw` takes ownership), `gather_rows`,
+  `exp` / `log` / `neg` / `div` forwards (the list comps stay;
+  only the `__init__` dispatch goes), and the `exp` / `log` /
+  `cat` backward grads via `_from_raw` (the `cat` dim=1
+  scatter too). The backward grad arrays are fresh, so the
+  Day 14 ownership rule holds.
+- C 0-d broadcast add/sub (`darklearn/tensor.py` +
+  `darklearn/darkcore.py`): `__add__` / `__sub__` route a ()
+  Tensor operand through `broadcast_op_c` with cols=1 (the
+  kernel reads b[0] for every element); `__add__`'s reversed
+  () case swaps operands (add commutes), while `() - vector`
+  keeps the Python path (sub does not commute, the kernel's
+  operand order is fixed). The () operand is a float32 Tensor,
+  not a Python scalar, so there is no Day 28 1-ulp issue — both
+  paths compute float32(a) OP float32(b) in double and store
+  float32 (`broadcast_op_c`'s docstring records the exemption,
+  same as the tape's). Backward only reduces the grad, so
+  skipping `_broadcast_add` is safe (Day 23 reasoning).
+- nn.py constants via `_from_raw` (`darklearn/nn.py`): the
+  SDPA causal mask, CrossEntropyLoss's scalar max and one-hot
+  mask, and the sinusoidal positions are built straight from
+  fresh arrays — all constants (no grad, no parents), so
+  `_from_raw` gives exactly the right object, and
+  `array("f", ...)` converts in C exactly as `__init__`'s fast
+  path did (values bit-identical).
+- Topo build skips non-requiring subtrees
+  (`darklearn/tensor.py`): `backward()`'s iterative walk now
+  skips a node that does not require grad — such a node has no
+  ancestor that does (requires_grad propagates forward at
+  construction), and every `_bw` closure guards its accumulation
+  on the parent's requires_grad (audited: all 32 closures in
+  the file), so the subtree's backward is a no-op. Pinned by a
+  probe (`~/workspace/day29_probe_build.py`): old walk vs new
+  walk on identical graphs, **0 grad mismatches over all 876
+  nodes/batch**, topo 876 -> 820 (56 constant leaves dropped
+  per batch), 0 non-requiring nodes with a grad set.
+- Tape decision (README): the tape stays the
+  correctness/reference engine — see Honest notes.
+- `examples/bench_backward.py`: zero-d section (C vs Python
+  A/B by toggling `tensor._C_AVAILABLE`); audit baselines
+  updated to the Day 29 count. `__version__` bumped to
+  `0.1.0-day29`.
+- `tests/test_day29.py`: 15 new tests.
+
+### Measured results (2026-12-14, Python 3.12.3, gcc 13.3, local VM)
+- **Audit** (`audit_tensor_churn.py`): **204**
+  constructions/epoch (was 8,799 — slice 2: 3,822, slice 3:
+  3,018, slice 4: 204), detach 51, `_flatten` 504, graph nodes
+  33,066 — unchanged. The remaining 204 are the DataLoader
+  batches (102) and the per-batch root grad (51) + its detach
+  (51): user data loading and one unavoidable copy per batch.
+  The `__init__` churn the audit was built to find is gone.
+- **C zero-d add/sub**: forward-only isolated (probe
+  `~/workspace/day29_probe_zerod.py`): **9.88x**, bit-identical
+  (0.0040 vs 0.0393 ms/call at (384,)); the full
+  forward+backward op (`bench_backward.py`): **0.94x / 1.41x /
+  1.78x** at (16,) / (64,) / (384,) — the fixed sum/backward
+  overhead dominates the op at tiny sizes (the (16,) cell is
+  the same pattern as Day 14's C matmul grads at (8,16): the C
+  call overhead eats the gain). The epoch effect is the 804
+  calls x ~0.037 ms saved in the forward.
+- **Topo skip** (probe): topo 876 -> **820** nodes/batch; grads
+  bit-identical across all 876 nodes; per-batch forward+backward
+  13.08 ms (old) vs 13.16 ms (new) — **1.006x, within noise**.
+  The walk was 0.073s own per epoch; 6% of that is ~0.005s on
+  a ~1s epoch, below the timer noise. Reported as a cleanup
+  with a proof, not a speedup claim.
+- **Re-profile, tiny-LM epoch** (`profile_forward.py`):
+  forward **0.60s (62.3%)**, `loss.backward()` **0.34s
+  (35.0%)**, clip+step 0.03s (2.7%), full epoch **0.96s**
+  (Day 28: 1.20s). `profile_backward.py`: forward 0.59s
+  (63.0%), backward **0.32s (34.2%)**, clip+step 0.03s, epoch
+  **0.94s** (Day 28: 1.40s). `profile_train_step.py`: forward
+  0.55s (57.5%), backward+clip+step 0.41s (42.5%), epoch
+  **0.96s** (Day 28: 1.21s). The phase split is flat (forward
+  ~62%, backward ~35%); the epoch absolute moved with the VM
+  (Day 28 was the slow-VM day), so it is not quoted as a
+  speedup. Forward's top sink is still `_new` machinery
+  (0.070s own over 33,015 calls + `_new_raw` 0.051s over
+  39,447); backward's top is `matmul_t_grads_c` (0.054s) and
+  `_reduce_grad` (0.040s) — both small.
+- **Tape** (`profile_tape_block.py`): **2.55 ms/step** (leaves
+  0.19, forward 0.97, backward 1.15, step 0.24); the per-op
+  backward table is still flat — biggest branch layernorm
+  **0.044 ms (1.7% of the step)**.
+  `bench_tape_transformer.py`: Tensor 1.15 ms/step, tape 2.27
+  — ratio **1.97x** (Day 28: 2.28x), gap 0.0000. MLP benches:
+  shallow **1.23x**, deep **1.69x** (Day 28: 1.26x / 1.37x).
+- **DarkCore bench** (`bench_darkcore.py`): rows 5.37x, C 595x
+  vs naive at n=128.
+
+### Test results (2026-12-14, Python 3.12.3, local VM)
+- `python3 tests/test_day29.py` — **15/15 PASS**:
+  `test_getitem_forward_uses_new_raw`,
+  `test_sum_reshape_gather_rows_use_new_raw`,
+  `test_exp_log_neg_cat_backward_uses_from_raw`,
+  `test_converted_ops_gradcheck`,
+  `test_zero_d_sub_uses_c_kernel`,
+  `test_zero_d_parity_c_vs_python`, `test_zero_d_gradcheck`,
+  `test_zero_d_zero_size`, `test_sdpa_mask_uses_from_raw`,
+  `test_cross_entropy_uses_from_raw`,
+  `test_sinusoidal_values`,
+  `test_sdpa_causal_and_ce_values`,
+  `test_build_skips_constant_subtree`,
+  `test_build_nonrequiring_root`,
+  `test_build_fanout_with_constant`
+- Full suite: **262/262 PASS** (Day 28's 247 + Day 29's 15;
+  every `tests/test_*.py` run individually, all green)
+- `python3 examples/train_mlp.py` — **loss 0.3624 -> 0.0000** (unchanged)
+- `python3 examples/tiny_gpt.py` — **loss 11.2851 -> 0.0001** (unchanged)
+- `python3 examples/generate_text.py` — **greedy reproduces the
+  sentence** (unchanged)
+- `python3 examples/train_tiny_lm.py` — **train 10.1170 ->
+  0.4000 in 12 epochs, val perplexity 1.00, checkpoint meta
+  identical to Days 25–28** — the trajectory is bit-identical
+  across all five slices (the Day 25 standard)
+- `python3 examples/bench_backward.py` — **zero-d full-op
+  0.94–1.78x (forward-only 9.88x isolated); clip+Adam
+  ~43x; broadcast mul 3.78–7.46x** (see above)
+- `python3 examples/profile_forward.py` — **epoch 0.96s,
+  forward 62.3%, backward 35.0%** (was 1.20s)
+- `python3 examples/profile_backward.py` — **epoch 0.94s,
+  backward 34.2%** (was 1.40s)
+- `python3 examples/profile_train_step.py` — **epoch 0.96s**
+  (was 1.21s)
+- `python3 examples/profile_forward_machinery.py` — **zero-d
+  804 calls / 41.42 ms; _new list 4,524 vs array 28,491**
+  (see above)
+- `python3 examples/audit_tensor_churn.py` — **204
+  constructions** (was 8,799)
+- `python3 examples/profile_tape_block.py` — **2.55 ms/step;
+  biggest backward branch 1.7%** (see above)
+- `python3 examples/bench_tape_transformer.py` — **tape
+  1.97x, gap 0.0000**; `bench_tape_vs_tensor.py` — **shallow
+  1.23x, deep 1.69x**
+
+### Honest notes
+- **The `__init__` churn is gone, and the audit has nothing
+  left to find.** Day 13's audit counted 195,708
+  `Tensor.__init__` calls per epoch; Day 29 counts 204, and
+  all of them are either user data loading (DataLoader batches,
+  102) or the one root-grad copy per batch (51 + its detach,
+  51). Every construction the library itself built per op is
+  now a `_new_raw` / `_from_raw` ownership transfer. The audit
+  script stays as the regression check (its baseline is now
+  204), but the churn story that started Month 6 is closed —
+  the remaining costs are per-call machinery (`_new` /
+  `_new_raw` at 0.070s + 0.051s own), not construction counts.
+- **The zero-d numbers need both halves reported.** The
+  forward alone is 9.88x (isolated probe, bit-identical), but
+  the full forward+backward op is 0.94–1.78x because the sum
+  node, the backward dispatch and `zero_grad` dominate the op
+  at these sizes. Quoting only the 9.88x would be the same
+  mistake as quoting a kernel ratio as a training speedup
+  (Days 13/21). Both numbers are in the bench and in this
+  entry.
+- **The topo skip is a cleanup, not a speedup.** Topo drops
+  876 -> 820 nodes/batch with 0 grad mismatches, but the batch
+  time is 1.006x — noise. The value is removing no-op work
+  from the walk with a proof, not the ~0.005s/epoch it saves.
+- **Tape decision (Day 29 task 4, decided): the tape stays
+  the correctness/reference engine.** Re-measured today: block
+  2.55 ms/step, biggest backward branch 1.7% of the step,
+  transformer ratio 1.97x. A fused block forward is the only
+  remaining tape lever and it is a design change, not a daily
+  slice — it would replace the tape's per-op records with one
+  fused block record, which also weakens the tape's role as an
+  independent implementation that must agree with Tensor op by
+  op (the 0.0000 gap is the check that both engines implement
+  the same maths). So no further tape speed work in the daily
+  cadence; revisit only if a use case needs the tape itself to
+  be fast. The README carries the decision.
+- **Push notes:** push (1/8) was interrupted twice by service
+  restarts mid-call; the head stayed at Day 28's `3f5704a79`
+  both times, so nothing had landed and the third attempt
+  succeeded as `eb5caa55` (same pattern as Days
+  6/12/14/15/16/18/21/22/23). Push (6/8) was interrupted once
+  the same way; the head stayed at `a361ff79` and the retry
+  landed as `9eebce86`. No duplicate commits resulted.
+- **Bugs fixed during Day 29**
+1. Test-design fix (caught before running): the SDPA-mask spy
+   assertion first matched any (3, 3) `_from_raw` call holding
+   -1e9 — the scores+mask add output also holds ≈-1e9 values.
+   The test now asserts the exact mask data (0 on/below the
+   diagonal, -1e9 above it).
+2. Test-design fix (caught before running): the CE scalar-max
+   assertion first matched any () call holding 3.0 — the row-1
+   exp sum is also 3.0. The test now asserts the *first* ()
+   call is (3.0,) (row 0's max, which precedes that sum) plus
+   the one-hot mask and row 1's (0.5,) max.

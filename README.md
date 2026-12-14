@@ -280,6 +280,28 @@ controlled ones.
   (now iterative — see below), then `matmul_t._bw` and
   `narrow._bw2` (the `narrow_grad_c` wrapper's bytes +
   `frombytes` is gone — the scatter now writes in place).
+  **Day 29:** the epoch is **0.96s**
+  (`profile_forward.py`: forward 0.60s, 62.3%, backward
+  0.34s, 35.0%, clip+step 0.03s, 2.7%) and **0.94s**
+  (`profile_backward.py`: forward 0.59s, 63.0%, backward
+  0.32s, 34.2%) and **0.96s** (`profile_train_step.py`:
+  forward 0.55s, 57.5%, backward+clip+step 0.41s) — the
+  phase split is flat vs Day 28 (forward ~62%, backward
+  ~35%); the absolute moved with the VM, so it is not
+  quoted as a speedup. Constructions per epoch: **204**
+  (audit; was 8,799 — the remaining list-builders went
+  through `_new_raw`, the 0-d add/sub went through C, and
+  the nn.py constants went through `_from_raw`; the 204
+  left are DataLoader batches, 102, and the per-batch root
+  grad, 51, plus its detach, 51 — the `__init__` churn the
+  audit was built to find is gone). The 0-d add/sub is the
+  only Python path the Day 29 profile found in add/sub
+  (804 calls / 41.42 ms per epoch); forward-only it is
+  **9.88x** isolated (bit-identical), the full op 0.94–1.78x
+  (the sum/backward overhead dominates at tiny sizes).
+  Backward's walk now skips non-requiring subtrees (topo
+  876 -> 820 nodes/batch, 0 grad mismatches — a cleanup,
+  not a speedup: the batch time is 1.006x, noise).
 - **C row-reduction** (Day 21): one C call for the column sums a
   broadcast grad reduction needs (`reduce_rows`: out[c] =
   sum_r g[r*cols+c], double accumulation in row order).
@@ -705,6 +727,29 @@ controlled ones.
   backward. The topo `build` is still backward's top sink
   (0.094s cumulative) — its cost is the walk itself, not
   recursion.
+- **C zero-d add/sub + the last `_new_raw` conversions**
+  (Day 29): `__add__` / `__sub__` route a () Tensor operand
+  through `broadcast_op_c` with cols=1 (the kernel reads
+  b[0] for every element) — the () operand is a float32
+  Tensor, not a Python scalar, so there is no Day 28 1-ulp
+  issue, and the reversed () case swaps operands for add
+  while `() - vector` keeps Python (sub does not commute).
+  Forward-only **9.88x** isolated, bit-identical; the full
+  op 0.94–1.78x (the sum/backward overhead dominates at tiny
+  sizes). The remaining list-builders (getitem, sum, reshape,
+  gather_rows, exp/log/neg/div forwards, exp/log/cat
+  backwards) now build a fresh array and take ownership via
+  `_new_raw` / `_from_raw`, and the nn.py constants (SDPA
+  mask, CE scalar max + one-hot mask, sinusoidal positions)
+  are built via `_from_raw` directly. Audit: **8,799 ->
+  204** constructions/epoch — the 204 left are DataLoader
+  batches (102) and the per-batch root grad (51) plus its
+  detach (51). The topo walk now skips non-requiring
+  subtrees (a node that does not require grad has no
+  ancestor that does, and all 32 `_bw` closures guard on
+  requires_grad): topo 876 -> 820 nodes/batch, 0 grad
+  mismatches — a cleanup, not a speedup (batch time 1.006x,
+  noise).
 - **C elementwise-mul grads** (Day 19): one C call for both grads
   of a same-shape `a * b` backward (`mul_grads`: G * B and G * A).
   `bench_backward.py`: 1.7–1.9x per mul call vs the Python list
