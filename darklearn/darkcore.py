@@ -733,14 +733,18 @@ def broadcast_op_c(a, b, rows: int, cols: int, op: int):
     use ``scalar_op_c`` instead (it takes ``s`` as a double); the
     tape's ``_elementwise_c`` scalar case is exempt because the
     tape wraps scalars into 0-d float32 tensors first, so both
-    its paths read the same rounded value. Raises if C is
-    unavailable. Division is not an op here (Python float
-    division by zero raises, C would return inf) — ``div`` keeps
-    its Python path. The kernel's operand order is fixed (matrix
-    first, row second), so a caller with the reversed orientation
-    swaps commutative operands itself or keeps the Python path —
-    ``Tensor`` only calls it with ``self`` as the matrix, the tape
-    (``_elementwise_c``) swaps add/mul and keeps Python for sub.
+    its paths read the same rounded value. The 0-d *Tensor*
+    operand (Day 29: ``row - Tensor([m])``) is exempt for the same
+    reason — the () Tensor's value is already float32, and the
+    Python fallback reads ``float(b._data[0])``, the exact same
+    value. Raises if C is unavailable. Division is not an op here
+    (Python float division by zero raises, C would return inf) —
+    ``div`` keeps its Python path. The kernel's operand order is
+    fixed (matrix first, row second), so a caller with the reversed
+    orientation swaps commutative operands itself or keeps the
+    Python path — ``Tensor`` only calls it with ``self`` as the
+    matrix, the tape (``_elementwise_c``) swaps add/mul and keeps
+    Python for sub.
     """
     if not C_AVAILABLE:
         raise RuntimeError("C core not built — run scripts/build_c.py, "

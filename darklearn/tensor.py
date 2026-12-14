@@ -469,6 +469,27 @@ class Tensor:
             out_flat = _broadcast_op_c(self._data, other._data, 1,
                                        self.numel, 0)
             shape = self.shape
+        elif (_C_AVAILABLE and other.shape == ()):
+            # Day 29: the 0-d-operand case — one C call with cols=1
+            # (the kernel reads b[0] for every element). This was
+            # the only Python path left in add/sub (Day 29 profile:
+            # 804 calls / 41.42 ms per epoch, 41.2% of add/sub time
+            # — CrossEntropyLoss's ``row - Tensor([m])``). The
+            # operand is a float32 Tensor, not a Python scalar, so
+            # there is no 1-ulp issue: both paths compute
+            # float32(a) OP float32(b) in double and store float32
+            # (Day 28's warning was about a double scalar rounded
+            # to float32 first). Backward only reduces the grad,
+            # so skipping _broadcast_add is safe (Day 23 reasoning).
+            out_flat = _broadcast_op_c(self._data, other._data,
+                                       self.numel, 1, 0)
+            shape = self.shape
+        elif (_C_AVAILABLE and self.shape == ()):
+            # Day 29: the reversed 0-d case — add commutes, so the
+            # operands swap into the kernel's (matrix, row) order.
+            out_flat = _broadcast_op_c(other._data, self._data,
+                                       other.numel, 1, 0)
+            shape = other.shape
         elif (_C_AVAILABLE and len(self.shape) == 2
                 and len(other.shape) == 1
                 and self.shape[1] == other.shape[0]):
@@ -527,6 +548,17 @@ class Tensor:
             # reasoning as __add__.
             out_flat = _broadcast_op_c(self._data, other._data, 1,
                                        self.numel, 1)
+            shape = self.shape
+        elif (_C_AVAILABLE and other.shape == ()):
+            # Day 29: the 0-d-operand case — one C call with cols=1
+            # (same reasoning as __add__'s branch above). This is
+            # the CrossEntropyLoss path (``row - Tensor([m])`` and
+            # ``shifted - log_sum``): 804 calls/epoch, the whole
+            # remaining ``op:sub`` site. The reversed 0-d case
+            # (``() - vector``) keeps the Python path — sub does
+            # not commute, and the kernel's operand order is fixed.
+            out_flat = _broadcast_op_c(self._data, other._data,
+                                       self.numel, 1, 1)
             shape = self.shape
         elif (_C_AVAILABLE and len(self.shape) == 2
                 and len(other.shape) == 1
