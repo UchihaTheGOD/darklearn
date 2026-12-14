@@ -1532,6 +1532,24 @@ class Tensor:
             if id(node) in visited:
                 continue
             visited.add(id(node))
+            if not node.requires_grad:
+                # Day 29: a node that does not require grad has no
+                # ancestor that does — requires_grad propagates
+                # forward at construction (a node requires grad iff
+                # some parent does) — and every _bw closure guards
+                # its accumulation on the parent's requires_grad
+                # (audited: all 32 closures in this file), so this
+                # whole subtree's backward is a no-op and none of
+                # its grads is ever read (the Day 29 probe finds 0
+                # non-requiring nodes with a grad set). Skip it:
+                # in the tiny-LM epoch this drops the constant
+                # leaves (SDPA mask, one-hot masks, positions —
+                # 56 nodes per batch) from topo. The check is on
+                # the node's own property, not the path, so a
+                # requiring node is never skipped — and a skipped
+                # node cannot hide a requiring ancestor, because
+                # such an ancestor would make the node require grad.
+                continue
             stack.append((node, True))
             for p in reversed(node._prev):
                 stack.append((p, False))
