@@ -738,8 +738,9 @@ class Tensor:
         if _is_scalar(other):
             s = float(other)
             out_flat = [a / s for a in self._data]
-            out = self._new(out_flat, self.shape, (self,), "div_scalar",
-                            lambda: None)
+            # Day 29: array straight to _new (same treatment as exp).
+            out = self._new(array("f", out_flat), self.shape, (self,),
+                            "div_scalar", lambda: None)
 
             def _bw():
                 if out.grad is not None and self.requires_grad:
@@ -760,7 +761,9 @@ class Tensor:
         other = self._as_tensor(other)
         a_flat, b_flat, shape = self._broadcast_add(other)
         out_flat = [a / b for a, b in zip(a_flat, b_flat)]
-        out = self._new(out_flat, shape, (self, other), "div", lambda: None)
+        # Day 29: array straight to _new (same treatment as exp).
+        out = self._new(array("f", out_flat), shape, (self, other),
+                        "div", lambda: None)
 
         def _bw():
             if out.grad is None:
@@ -784,8 +787,10 @@ class Tensor:
         return out
 
     def __neg__(self):
-        out = self._new([-float(x) for x in self._data], self.shape,
-                        (self,), "neg", lambda: None)
+        # Day 29: array straight to _new (same treatment as exp;
+        # this was 402 constructions/epoch).
+        out = self._new(array("f", [-float(x) for x in self._data]),
+                        self.shape, (self,), "neg", lambda: None)
 
         def _bw():
             if out.grad is not None and self.requires_grad:
@@ -1079,23 +1084,30 @@ class Tensor:
 
     def exp(self) -> "Tensor":
         out_flat = [math.exp(float(x)) for x in self._data]
-        out = self._new(out_flat, self.shape, (self,), "exp", lambda: None)
+        # Day 29: the forward list comp stays (math.exp per element),
+        # but the array is built once in C and _new takes ownership
+        # of it (Day 28) instead of routing the list through
+        # __init__ (this was 402 constructions/epoch).
+        out = self._new(array("f", out_flat), self.shape, (self,),
+                        "exp", lambda: None)
 
         def _bw():
             if out.grad is not None and self.requires_grad:
                 g = [float(gv) * ov for gv, ov in zip(out.grad._data, out_flat)]
-                self._accum(Tensor(g, shape=self.shape))
+                self._accum(Tensor._from_raw(array("f", g), self.shape))
         out._backward = _bw
         return out
 
     def log(self) -> "Tensor":
         out_flat = [math.log(float(x)) for x in self._data]
-        out = self._new(out_flat, self.shape, (self,), "log", lambda: None)
+        # Day 29: same treatment as exp (402 constructions/epoch).
+        out = self._new(array("f", out_flat), self.shape, (self,),
+                        "log", lambda: None)
 
         def _bw():
             if out.grad is not None and self.requires_grad:
                 g = [float(gv) / float(xv) for gv, xv in zip(out.grad._data, self._data)]
-                self._accum(Tensor(g, shape=self.shape))
+                self._accum(Tensor._from_raw(array("f", g), self.shape))
         out._backward = _bw
         return out
 
@@ -1418,7 +1430,10 @@ class Tensor:
 
     def sum(self) -> "Tensor":
         total = sum(float(x) for x in self._data)
-        out = self._new([total], (), (self,), "sum", lambda: None)
+        # Day 29: the 1-element list went through __init__ (804
+        # constructions/epoch) — a fresh 1-element array goes
+        # straight to _new_raw via _new (Day 28 ownership).
+        out = self._new(array("f", [total]), (), (self,), "sum", lambda: None)
 
         def _bw():
             if out.grad is not None and self.requires_grad:
@@ -1438,7 +1453,11 @@ class Tensor:
             shape = tuple(shape)
         if _numel(shape) != self.numel:
             raise ValueError(f"reshape {self.shape} to {shape}: size mismatch")
-        out = self._new(list(self._data), shape, (self,), "reshape", lambda: None)
+        # Day 29: the slice is already a fresh array('f') copy (C),
+        # so _new takes ownership of it instead of list() + __init__
+        # (this was 402 constructions/epoch). Never pass self._data
+        # itself — _new_raw takes ownership, and self still owns it.
+        out = self._new(self._data[:], shape, (self,), "reshape", lambda: None)
         orig = self.shape
 
         def _bw():
@@ -1501,8 +1520,11 @@ class Tensor:
         # Preserves the autograd graph: grad flows back to the sliced row.
         if len(self.shape) == 1:
             i = idx if idx >= 0 else idx + self.shape[0]
-            out = self._new([float(self._data[i])], (), (self,), "getitem",
-                            lambda: None)
+            # Day 29: the 1-element list went through __init__ — a
+            # fresh 1-element array goes straight to _new_raw via
+            # _new (Day 28 ownership).
+            out = self._new(array("f", [float(self._data[i])]), (),
+                            (self,), "getitem", lambda: None)
 
             def _bw1():
                 if out.grad is not None and self.requires_grad:
@@ -1520,7 +1542,11 @@ class Tensor:
             rows, cols = self.shape
             r = idx if idx >= 0 else idx + rows
             start = r * cols
-            out = self._new(list(self._data[start:start + cols]), (cols,),
+            # Day 29: the row slice is already a fresh array('f')
+            # copy (C) — _new takes ownership of it instead of
+            # list() + __init__ (this was 804 constructions/epoch,
+            # the biggest remaining getitem site).
+            out = self._new(self._data[start:start + cols], (cols,),
                             (self,), "getitem", lambda: None)
 
             def _bw2():
@@ -1555,7 +1581,9 @@ class Tensor:
         for i in idxs:
             start = i * cols
             out_flat.extend(float(x) for x in self._data[start:start + cols])
-        out = self._new(out_flat, (len(idxs), cols), (self,),
+        # Day 29: array straight to _new (this was 402
+        # constructions/epoch); the list comp stays.
+        out = self._new(array("f", out_flat), (len(idxs), cols), (self,),
                         "gather_rows", lambda: None)
 
         def _bw():
@@ -1753,7 +1781,8 @@ class Tensor:
                                         t._data[base:base + cols])
                 out_shape = (rows, sum(t.shape[1] for t in tensors))
                 sizes = None  # dim=1 slices per row, handled below
-        out = tensors[0]._new(out_flat, out_shape, tuple(tensors),
+        # Day 29: array straight to _new (the list comp stays).
+        out = tensors[0]._new(array("f", out_flat), out_shape, tuple(tensors),
                               "cat", lambda: None)
 
         def _bw():
@@ -1765,7 +1794,11 @@ class Tensor:
                     if t.requires_grad:
                         g = [float(x) for x in
                              out.grad._data[offset:offset + n]]
-                        t._accum(Tensor(g, shape=t.shape))
+                        # Day 29: same _from_raw treatment as the
+                        # exp/log backward (this was 402
+                        # constructions/epoch).
+                        t._accum(Tensor._from_raw(array("f", g),
+                                                  t.shape))
                     offset += n
             else:  # 2-d, dim == 1
                 rows, out_cols = out_shape
@@ -1780,7 +1813,9 @@ class Tensor:
                             for c in range(cols):
                                 g[dst + c] = float(
                                     out.grad._data[src + c])
-                        t._accum(Tensor(g, shape=t.shape))
+                        # Day 29: same _from_raw treatment.
+                        t._accum(Tensor._from_raw(array("f", g),
+                                                  t.shape))
                     offset += cols
         out._backward = _bw
         return out
