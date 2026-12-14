@@ -63,7 +63,11 @@ HERE = Path(__file__).resolve().parent
 # Day 23 baseline (2026-12-08, after the fused GELU + getitem _from_raw):
 # Day 24 baseline (2026-12-09, after softmax/gather_rows _from_raw
 # + the broadcast mul kernel):
-BASELINE_INIT = 50958
+# Day 29 baseline (2026-12-14, after the _new_raw conversions,
+# the C zero-d add/sub and the nn.py constants): the only
+# Tensor.__init__ calls left are the DataLoader batches (102) and
+# the per-batch root grad (51) + its detach (51).
+BASELINE_INIT = 204
 BASELINE_DETACH = 51
 BASELINE_FLATTEN = 504
 
@@ -182,7 +186,7 @@ def main():
     total = counts["init_total"]
     print(f"\none epoch: {elapsed:.2f}s (counters on), "
           f"{total} Tensor.__init__ calls "
-          f"(Day 24 baseline: {BASELINE_INIT})")
+          f"(Day 29 baseline: {BASELINE_INIT})")
     print(f"detach calls: {counts['detach_total']} "
           f"(Day 24 baseline: {BASELINE_DETACH})")
     print(f"_flatten calls: {flat_counts['total']} "

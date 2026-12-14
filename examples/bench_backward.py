@@ -256,6 +256,27 @@ def _time_scalar_mul(m, n, reps):
     return (time.perf_counter() - t0) / reps * 1000.0
 
 
+def _time_zero_d(n, reps):
+    """Forward + backward of ``(x - s).sum()`` (n,) - () Tensor, ms/call.
+
+    The Day 29 C path (``broadcast_op`` with cols=1) vs the Python
+    path (the 0-d expansion list in ``_broadcast_add`` plus the zip
+    list comp). The () operand is a float32 Tensor, not a Python
+    scalar, so both paths compute the same float32 values — the
+    Day 28 scalar warning does not apply here. The shapes are the
+    CrossEntropyLoss shapes from the Day 29 profile (804 calls /
+    41.42 ms per epoch, the only Python path left in add/sub). The
+    caller toggles ``tensor._C_AVAILABLE`` to A/B it in one process.
+    """
+    x = Tensor.randn((n,), seed=0, requires_grad=True)
+    s = Tensor([1.25], shape=())
+    t0 = time.perf_counter()
+    for _ in range(reps):
+        x.zero_grad()
+        (x - s).sum().backward()
+    return (time.perf_counter() - t0) / reps * 1000.0
+
+
 def _time_broadcast_add(m, n, reps):
     """Forward only of ``x + b`` (m, n) + (n,), ms per call.
 
@@ -717,6 +738,22 @@ def main():
         finally:
             tensor_mod._C_AVAILABLE = True
         print(f"  ({m},{n}): {ms_c:>9.3f} {ms_py:>9.3f} "
+              f"{ms_py / ms_c:>7.2f}x")
+    print("\nzero-d sub forward+backward (x - s) (ms/call, C vs Python):")
+    print(f"  {'shape':>18} {'C':>9} {'Python':>9} {'speedup':>8}")
+    for n, reps in [(16, 200), (64, 200), (384, 100)]:
+        if not dc.C_AVAILABLE:
+            print("  C core not built — Python numbers only")
+            ms_py = _time_zero_d(n, reps)
+            print(f"  ({n},): {ms_py:>9.3f} (Python only)")
+            continue
+        ms_c = _time_zero_d(n, reps)
+        tensor_mod._C_AVAILABLE = False  # force the Python lists
+        try:
+            ms_py = _time_zero_d(n, reps)
+        finally:
+            tensor_mod._C_AVAILABLE = True
+        print(f"  ({n},): {ms_c:>9.3f} {ms_py:>9.3f} "
               f"{ms_py / ms_c:>7.2f}x")
     print("\nfused Tensor GELU forward+backward (ms/call, C vs Python):")
     print(f"  {'shape':>18} {'C':>9} {'Python':>9} {'speedup':>8}")
