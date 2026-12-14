@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from array import array
 import math
 import random
 
@@ -268,7 +269,11 @@ def sinusoidal_positional_encoding(seq_len: int, d_model: int) -> Tensor:
             denom = 10000.0 ** (2 * (i // 2) / d_model)
             angle = pos / denom
             flat.append(math.sin(angle) if i % 2 == 0 else math.cos(angle))
-    return Tensor(flat, shape=(seq_len, d_model))
+    # Day 29: a constant (no grad) — built straight from the fresh
+    # array instead of through __init__ (402 constructions/epoch).
+    # array("f", flat) converts in C, exactly what __init__'s fast
+    # path did, so the values are bit-identical.
+    return Tensor._from_raw(array("f", flat), (seq_len, d_model))
 
 
 def scaled_dot_product_attention(q: Tensor, k: Tensor, v: Tensor,
@@ -298,7 +303,11 @@ def scaled_dot_product_attention(q: Tensor, k: Tensor, v: Tensor,
     if causal:
         mask = [0.0 if c <= r else -1e9
                 for r in range(seq_q) for c in range(seq_k)]
-        scores = scores + Tensor(mask, shape=(seq_q, seq_k))
+        # Day 29: the mask is a constant (no grad) — built straight
+        # from the fresh array instead of through __init__ (this was
+        # the biggest remaining site, 1,608 constructions/epoch).
+        scores = scores + Tensor._from_raw(array("f", mask),
+                                           (seq_q, seq_k))
     weights = scores.softmax(dim=-1)
     return weights @ v
 
@@ -448,7 +457,10 @@ class CrossEntropyLoss(Module):
             row = logits[i]  # (classes,)
             # stable log-softmax for one row, built from Tensor ops
             m = max(float(x) for x in row._data)
-            shifted = row - Tensor([m], shape=())
+            # Day 29: the scalar max and the one-hot mask are
+            # constants (no grad) — built straight from fresh arrays
+            # instead of through __init__ (804 constructions/epoch).
+            shifted = row - Tensor._from_raw(array("f", [m]), ())
             exp_row = shifted.exp()
             log_sum = exp_row.sum().log()
             log_prob = shifted - log_sum
@@ -456,7 +468,8 @@ class CrossEntropyLoss(Module):
             # Build via sum with a one-hot mask (no grad through mask).
             mask = [0.0] * classes
             mask[int(targets[i])] = 1.0
-            picked = (log_prob * Tensor(mask, shape=(classes,))).sum()
+            picked = (log_prob * Tensor._from_raw(
+                array("f", mask), (classes,))).sum()
             nll = -picked
             total = nll if total is None else total + nll
         return total / float(batch)
