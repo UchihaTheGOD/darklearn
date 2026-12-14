@@ -18,6 +18,20 @@ optimised — measurement only, it changes no training code:
 4. ``narrow_grad_c`` wrapper: how much of its 0.050s own time (Day 27)
    is the ``array.frombytes`` copy vs the C call itself?
 
+Day 29 adds two more questions, same setup (the Day 28 audit left
+8,799 ``Tensor.__init__`` calls/epoch: SDPA 1,608, getitem 804,
+CrossEntropyLoss 804, sub 804, sum 804):
+
+5. ``__add__`` / ``__sub__`` forward: which case (same-shape /
+   bias-add / 0-d-operand / reversed / fallback) still runs Python
+   loops, by call count + time? The C kernel covers same-shape and
+   bias-add (Days 23/28); the 0-d case is CrossEntropyLoss's
+   ``row - Tensor([m])`` and ``shifted - log_sum``.
+6. ``_new`` list vs array: which ops still pass a *list* to ``_new``
+   (so ``__init__`` runs) and which already pass a fresh ``array``
+   (so Day 28's ``_new`` ownership takes them to ``_new_raw``)? The
+   list ones are the candidates for a ``_new_raw`` conversion.
+
 Same setup as ``profile_forward.py`` (story corpus, seq_len 8,
 d_model 16, 2 TransformerBlocks, batch 8, 51 batches/epoch).
 
@@ -128,6 +142,94 @@ def time_mul_by_case(trainer, train_loader):
     return counts, times
 
 
+def time_add_sub_by_case(trainer, train_loader):
+    """One epoch with __add__/__sub__ wrapped: count + time by case.
+
+    Cases mirror time_mul_by_case, plus the 0-d-operand case (a ()
+    Tensor on either side — CrossEntropyLoss's ``row - Tensor([m])``)
+    which the C kernel does not cover yet. ``__radd__``/``__rsub__``
+    delegate to these, so they are counted here too.
+    """
+    from darklearn.tensor import _is_scalar
+    counts = {}
+    times = {}
+
+    def _case(self, other):
+        if _is_scalar(other):
+            return "scalar"
+        o = other if isinstance(other, Tensor) else Tensor(other)
+        if self.shape == o.shape:
+            return "same-shape"
+        if (len(self.shape) == 2 and len(o.shape) == 1
+                and self.shape[1] == o.shape[0]):
+            return "bias"
+        if (len(o.shape) == 2 and len(self.shape) == 1
+                and o.shape[1] == self.shape[0]):
+            return "reversed"
+        if self.shape == () or o.shape == ():
+            return "zero-d"
+        return "other"
+
+    def _timed(op):
+        def timed(self, other):
+            case = _case(self, other)
+            t0 = time.perf_counter()
+            out = op(self, other)
+            dt = time.perf_counter() - t0
+            counts[case] = counts.get(case, 0) + 1
+            times[case] = times.get(case, 0.0) + dt
+            return out
+        return timed
+
+    real_add, real_sub = Tensor.__add__, Tensor.__sub__
+    Tensor.__add__ = _timed(real_add)
+    Tensor.__sub__ = _timed(real_sub)
+    try:
+        model, loss_fn = trainer.model, trainer.loss_fn
+        model.train()
+        trainer.optimizer.zero_grad()
+        for xb, yb in train_loader:
+            x, y = lm_batch((xb, yb))
+            loss = loss_fn(model(x), y)
+            loss.backward()
+            trainer.optimizer.zero_grad()
+    finally:
+        Tensor.__add__, Tensor.__sub__ = real_add, real_sub
+    return counts, times
+
+
+def count_new_list_vs_array(trainer, train_loader):
+    """One epoch with _new wrapped: list vs fresh-array input, by op.
+
+    Day 28's ``_new`` takes ownership of a fresh ``array('f')``
+    (straight to ``_new_raw``); a list still goes through
+    ``Tensor.__init__``. This counts which ops still pass lists.
+    """
+    from darklearn.tensor import Tensor as T
+
+    counts = {}
+    real_new = T._new
+
+    def counting(self, flat, shape, parents, op, backward_fn):
+        kind = "array" if isinstance(flat, array) else "list"
+        counts[(op, kind)] = counts.get((op, kind), 0) + 1
+        return real_new(self, flat, shape, parents, op, backward_fn)
+
+    T._new = counting
+    try:
+        model, loss_fn = trainer.model, trainer.loss_fn
+        model.train()
+        trainer.optimizer.zero_grad()
+        for xb, yb in train_loader:
+            x, y = lm_batch((xb, yb))
+            loss = loss_fn(model(x), y)
+            loss.backward()
+            trainer.optimizer.zero_grad()
+    finally:
+        T._new = real_new
+    return counts
+
+
 def profile_build(trainer, train_loader):
     """cProfile around loss.backward() only, filtered to the build frame."""
     model, loss_fn = trainer.model, trainer.loss_fn
@@ -235,6 +337,30 @@ def main():
               f"time)")
     print(f"  {'TOTAL':12s} {mtotal:6d} calls  "
           f"{1000 * sum(mtimes.values()):8.2f} ms")
+
+    print("\n== __add__ / __sub__ forward by case, one epoch (Day 29) ==")
+    acounts, atimes = time_add_sub_by_case(trainer, train_loader)
+    atotal = sum(acounts.values())
+    for case in sorted(acounts, key=lambda c: -atimes[c]):
+        print(f"  {case:12s} {acounts[case]:6d} calls  "
+              f"{1000 * atimes[case]:8.2f} ms "
+              f"({100 * atimes[case] / sum(atimes.values()):4.1f}% of "
+              f"add/sub time)")
+    print(f"  {'TOTAL':12s} {atotal:6d} calls  "
+          f"{1000 * sum(atimes.values()):8.2f} ms")
+
+    print("\n== _new list vs fresh array, by op (Day 29) ==")
+    ncounts = count_new_list_vs_array(trainer, train_loader)
+    ops = sorted({op for op, _ in ncounts},
+                 key=lambda o: -sum(ncounts.get((o, k), 0)
+                                    for k in ("list", "array")))
+    for op in ops:
+        print(f"  {op:12s} list {ncounts.get((op, 'list'), 0):6d}  "
+              f"array {ncounts.get((op, 'array'), 0):6d}")
+    print(f"  {'TOTAL':12s} list "
+          f"{sum(v for (o, k), v in ncounts.items() if k == 'list'):6d}  "
+          f"array "
+          f"{sum(v for (o, k), v in ncounts.items() if k == 'array'):6d}")
 
     print("\n== cProfile: loss.backward() only, build / backward frames ==")
     print(profile_build(trainer, train_loader))
