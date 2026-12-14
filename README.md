@@ -509,7 +509,27 @@ controlled ones.
   fused block forward, not another kernel. Day 28 widened
   the gap by optimising Tensor's forward machinery (mul,
   `_new`) with no tape-side change. The Tensor engine is
-  the fast path now.
+  the fast path now. **Day 29 — decision: the tape stays the
+  correctness/reference engine.** Re-measured today: the
+  tape block step is **2.55 ms/step** (leaves 0.19, forward
+  0.97, backward 1.15, step 0.24) and the per-op backward
+  table is still flat — the biggest branch is layernorm at
+  0.044 ms (**1.7%** of the step). The transformer ratio is
+  **1.97x** (Tensor 1.15 ms/step, tape 2.27; Day 28: 2.28x),
+  shallow MLP **1.23x**, deep MLP **1.69x**, final-loss gap
+  still 0.0000 on all three graphs. A fused block forward
+  is the only remaining tape lever, and it is a design
+  change, not a daily slice: it would replace the tape's
+  per-op records with one fused block record, which also
+  weakens the tape's role as an *independent* implementation
+  that must agree with Tensor op by op (the 0.0000 gap is
+  the check that both engines implement the same maths).
+  So the tape is not being sped up further in the daily
+  cadence — it stays the reference the Tensor engine is
+  checked against, and the C kernels it shares keep serving
+  both. Revisit only if a use case needs the tape itself to
+  be fast; that is a deliberate design decision, not an
+  optimisation slice.
 - **C LayerNorm forward** (Day 25): one C call
   (`layer_norm_fwd`: per-row mean/var in double, returning
   out + the saved x_hat + the per-row inv_std) for
