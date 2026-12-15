@@ -692,6 +692,59 @@ def tanh_grads_c(g, out, n: int):
     return res
 
 
+def unary_fwd_c(x, n: int, op: int):
+    """One unary elementwise forward via the C core.
+
+    ``x`` is flat row-major, ``n`` elements; ``op`` is 0 (exp),
+    1 (log), 2 (neg) or 3 (tanh). Returns an ``array('f')``.
+    One Python->C crossing, each element computed in double and
+    stored as float32 — matches the Python list comps in
+    ``Tensor.exp`` / ``log`` / ``__neg__`` / ``tanh`` to float32
+    rounding. Error behaviour matches the Python path: log raises
+    ValueError for x <= 0, exp raises OverflowError when the
+    result would not fit in float32 (the C kernel raises both
+    itself, so the wrapper needs no pre-scan). Raises if C is
+    unavailable, or ValueError for an op outside 0-3.
+    """
+    if not C_AVAILABLE:
+        raise RuntimeError("C core not built — run scripts/build_c.py, "
+                           "or use the pure-Python unary op instead")
+    if op not in (0, 1, 2, 3):
+        raise ValueError("unary op must be 0 (exp), 1 (log), 2 (neg) "
+                         f"or 3 (tanh), got {op}")
+    raw = _C.unary_fwd(x, n, op)
+    out = array("f")
+    out.frombytes(raw)
+    return out
+
+
+def unary_grads_c(g, v, n: int, op: int):
+    """One unary elementwise grad via the C core.
+
+    ``g`` is the upstream grad, ``v`` the saved value — both flat
+    row-major, ``n`` elements; ``op`` is 0 (exp: ``g * out``,
+    v is the exp output), 1 (log: ``g / x``, v is the input),
+    2 (neg: ``-g``, v is ignored — pass ``g`` itself) or 3
+    (tanh: ``g * (1 - out^2)``, v is the tanh output). Returns an
+    ``array('f')``. One Python->C crossing, computed in double
+    and stored as float32 — matches the Python loops in the
+    ``_bw`` closures to float32 rounding. For op 1 the caller
+    guarantees v > 0 (the forward already raised for x <= 0).
+    Raises if C is unavailable, or ValueError for an op outside
+    0-3.
+    """
+    if not C_AVAILABLE:
+        raise RuntimeError("C core not built — run scripts/build_c.py, "
+                           "or use the pure-Python unary backward instead")
+    if op not in (0, 1, 2, 3):
+        raise ValueError("unary grad op must be 0 (exp), 1 (log), "
+                         f"2 (neg) or 3 (tanh), got {op}")
+    raw = _C.unary_grads(g, v, n, op)
+    res = array("f")
+    res.frombytes(raw)
+    return res
+
+
 def reduce_rows_c(g, rows: int, cols: int):
     """Column sums of a (rows, cols) grad via the C core.
 
