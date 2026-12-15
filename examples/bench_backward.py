@@ -277,6 +277,31 @@ def _time_zero_d(n, reps):
     return (time.perf_counter() - t0) / reps * 1000.0
 
 
+def _time_unary(op, m, n, reps):
+    """Forward + backward of ``(x.<op>()).sum()``, ms per call.
+
+    The Day 30 C path (``unary_fwd`` forward + ``unary_grads``
+    backward, one call each) vs the Python list comps. ``op`` is
+    "exp", "log", "neg" or "tanh". The log input is shifted to
+    (0.5, 1.5) before timing (``Tensor.rand`` gives [0, 1), and
+    log would raise on a non-positive value — the same ValueError
+    both paths raise). The shapes are the CrossEntropyLoss shapes
+    from the Day 29 profile (exp/log/neg at 402 calls each per
+    epoch, on (8, 384) rows). The caller toggles
+    ``tensor._C_AVAILABLE`` to A/B it in one process.
+    """
+    x = Tensor.rand((m, n), seed=0, requires_grad=True)
+    if op == "log":
+        x = x + 0.5
+    fn = {"exp": lambda t: t.exp(), "log": lambda t: t.log(),
+          "neg": lambda t: -t, "tanh": lambda t: t.tanh()}[op]
+    t0 = time.perf_counter()
+    for _ in range(reps):
+        x.zero_grad()
+        fn(x).sum().backward()
+    return (time.perf_counter() - t0) / reps * 1000.0
+
+
 def _time_broadcast_add(m, n, reps):
     """Forward only of ``x + b`` (m, n) + (n,), ms per call.
 
@@ -755,6 +780,24 @@ def main():
             tensor_mod._C_AVAILABLE = True
         print(f"  ({n},): {ms_c:>9.3f} {ms_py:>9.3f} "
               f"{ms_py / ms_c:>7.2f}x")
+    print("\nunary exp/log/neg/tanh forward+backward (ms/call, C vs Python):")
+    print(f"  {'op':>6} {'shape':>18} {'C':>9} {'Python':>9} {'speedup':>8}")
+    for op in ("exp", "log", "neg", "tanh"):
+        for (m, n), reps in [((8, 16), 200), ((8, 64), 200),
+                             ((8, 384), 100)]:
+            if not dc.C_AVAILABLE:
+                print("  C core not built — Python numbers only")
+                ms_py = _time_unary(op, m, n, reps)
+                print(f"  {op:>6} ({m},{n}): {ms_py:>9.3f} (Python only)")
+                continue
+            ms_c = _time_unary(op, m, n, reps)
+            tensor_mod._C_AVAILABLE = False  # force the Python lists
+            try:
+                ms_py = _time_unary(op, m, n, reps)
+            finally:
+                tensor_mod._C_AVAILABLE = True
+            print(f"  {op:>6} ({m},{n}): {ms_c:>9.3f} {ms_py:>9.3f} "
+                  f"{ms_py / ms_c:>7.2f}x")
     print("\nfused Tensor GELU forward+backward (ms/call, C vs Python):")
     print(f"  {'shape':>18} {'C':>9} {'Python':>9} {'speedup':>8}")
     for (m, n), reps in [((8, 16), 200), ((8, 64), 100),
