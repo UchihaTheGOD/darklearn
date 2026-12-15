@@ -26,7 +26,12 @@
  * sliced block of a zeroed buffer — a plain copy, bit-identical
  * to the Python scatter), plus the tanh forward (``tanh_fwd``:
  * elementwise tanh in one call, for the tape's ``tanh`` op and
- * the GELU it is built from).
+ * the GELU it is built from), plus the unary elementwise forward
+ * (``unary_fwd``: exp / log / neg / tanh in one call, for
+ * ``Tensor.exp`` / ``log`` / ``__neg__`` / ``tanh`` — the last
+ * Python list-comps in the tiny-LM epoch's forward, CrossEntropyLoss
+ * and BCELoss live on exp/log) and its grad (``unary_grads``:
+ * g*out / g/x / -g / g*(1-out^2) in one call).
  * No external libraries, only the C stdlib and the CPython C API.
  *
  * Inputs/outputs cross the boundary as raw float32 bytes: the Python
@@ -41,6 +46,7 @@
 
 #define PY_SSIZE_T_CLEAN
 #include <Python.h>
+#include <float.h>
 #include <math.h>
 #include <string.h>
 
@@ -1495,6 +1501,171 @@ darkcore_tanh_grads(PyObject *self, PyObject *args)
     return res;
 }
 
+/* --- unary elementwise forward ------------------------------------------ */
+/* unary_fwd(x, n, op) -> bytes
+ * One elementwise unary op in one call, op: 0=exp, 1=log, 2=neg,
+ * 3=tanh. The last Python list-comps in the tiny-LM epoch's
+ * forward: CrossEntropyLoss's ``shifted.exp()`` and ``log_sum``
+ * (``exp_row.sum().log()``), BCELoss's ``p.log()`` and its
+ * ``-(...)``, and ``nn.Tanh``'s ``x.tanh()`` — Day 29's
+ * profile_forward_machinery counted exp/log/neg at 402 calls
+ * each per epoch (tanh is fused away by Tensor.gelu in the epoch
+ * but is still a public op). Each element is computed in double
+ * and stored as float32 — the same rounding as the Python list
+ * comps in ``Tensor.exp`` / ``log`` / ``__neg__`` / ``tanh``.
+ * Error behaviour matches the Python path exactly, so the C
+ * kernel can replace it with no behaviour change: log raises
+ * ValueError ("math domain error") for x <= 0, as ``math.log``
+ * does; exp raises OverflowError ("math range error") when the
+ * result would not fit in float32 — the Python path raises the
+ * same OverflowError, either from ``math.exp`` itself (x > ~709)
+ * or from the ``array('f', ...)`` conversion (x in (88.7, 709]).
+ * tanh and neg cannot fail. Zero-size inputs return empty bytes.
+ * Needs libm (exp/log/tanh); build_c.py links -lm.
+ */
+static PyObject *
+darkcore_unary_fwd(PyObject *self, PyObject *args)
+{
+    PyObject *x_obj;
+    Py_ssize_t n;
+    long op;
+    if (!PyArg_ParseTuple(args, "Onl", &x_obj, &n, &op))
+        return NULL;
+    if (n < 0) {
+        PyErr_SetString(PyExc_ValueError, "n must be >= 0");
+        return NULL;
+    }
+    if (op < 0 || op > 3) {
+        PyErr_SetString(PyExc_ValueError,
+                        "unary op must be 0 (exp), 1 (log), 2 (neg) or 3 (tanh)");
+        return NULL;
+    }
+
+    Py_buffer x_buf;
+    if (get_float_buffer(x_obj, &x_buf, "x") < 0) return NULL;
+    if (check_len(&x_buf, n, "x") < 0) {
+        PyBuffer_Release(&x_buf);
+        return NULL;
+    }
+
+    PyObject *out = PyBytes_FromStringAndSize(
+        NULL, n * (Py_ssize_t)sizeof(float));
+    if (out == NULL) {
+        PyBuffer_Release(&x_buf);
+        return NULL;
+    }
+    float *x = (float *)x_buf.buf;
+    float *o = (float *)PyBytes_AS_STRING(out);
+
+    for (Py_ssize_t i = 0; i < n; i++) {
+        double xv = (double)x[i];
+        double r;
+        if (op == 0) {
+            r = exp(xv);
+            if (r > (double)FLT_MAX) {
+                Py_DECREF(out);
+                PyBuffer_Release(&x_buf);
+                PyErr_SetString(PyExc_OverflowError, "math range error");
+                return NULL;
+            }
+        } else if (op == 1) {
+            if (xv <= 0.0) {
+                Py_DECREF(out);
+                PyBuffer_Release(&x_buf);
+                PyErr_SetString(PyExc_ValueError, "math domain error");
+                return NULL;
+            }
+            r = log(xv);
+        } else if (op == 2) {
+            r = -xv;
+        } else {
+            r = tanh(xv);
+        }
+        o[i] = (float)r;
+    }
+
+    PyBuffer_Release(&x_buf);
+    return out;
+}
+
+/* --- unary elementwise grad --------------------------------------------- */
+/* unary_grads(g, v, n, op) -> bytes
+ * The one grad a unary backward needs, given the upstream grad G
+ * and a saved value V (both flat row-major, n elements), op:
+ * 0=exp (v is the exp output: grad = g * out), 1=log (v is the
+ * input: grad = g / x), 2=neg (v is ignored, the caller passes g
+ * itself: grad = -g), 3=tanh (v is the tanh output:
+ * grad = g * (1 - out^2)). Each element is computed in double
+ * and stored as float32 — the same rounding as the Python loops
+ * in ``Tensor.exp`` / ``log`` / ``__neg__`` / ``tanh``'s ``_bw``,
+ * so results match bit-for-bit. For op 1 the caller guarantees
+ * v > 0 (the forward already raised for x <= 0), so no
+ * division-by-zero check is needed here. Zero-size inputs return
+ * empty bytes.
+ */
+static PyObject *
+darkcore_unary_grads(PyObject *self, PyObject *args)
+{
+    PyObject *g_obj, *v_obj;
+    Py_ssize_t n;
+    long op;
+    if (!PyArg_ParseTuple(args, "OOnl", &g_obj, &v_obj, &n, &op))
+        return NULL;
+    if (n < 0) {
+        PyErr_SetString(PyExc_ValueError, "n must be >= 0");
+        return NULL;
+    }
+    if (op < 0 || op > 3) {
+        PyErr_SetString(PyExc_ValueError,
+                        "unary grad op must be 0 (exp), 1 (log), 2 (neg) or 3 (tanh)");
+        return NULL;
+    }
+
+    Py_buffer g_buf, v_buf;
+    if (get_float_buffer(g_obj, &g_buf, "g") < 0) return NULL;
+    if (get_float_buffer(v_obj, &v_buf, "v") < 0) {
+        PyBuffer_Release(&g_buf);
+        return NULL;
+    }
+    if (check_len(&g_buf, n, "g") < 0 ||
+        check_len(&v_buf, n, "v") < 0) {
+        PyBuffer_Release(&g_buf);
+        PyBuffer_Release(&v_buf);
+        return NULL;
+    }
+
+    PyObject *res = PyBytes_FromStringAndSize(
+        NULL, n * (Py_ssize_t)sizeof(float));
+    if (res == NULL) {
+        PyBuffer_Release(&g_buf);
+        PyBuffer_Release(&v_buf);
+        return NULL;
+    }
+    float *g = (float *)g_buf.buf;
+    float *v = (float *)v_buf.buf;
+    float *o = (float *)PyBytes_AS_STRING(res);
+
+    for (Py_ssize_t i = 0; i < n; i++) {
+        double gv = (double)g[i];
+        double vv = (double)v[i];
+        double r;
+        if (op == 0) {
+            r = gv * vv;
+        } else if (op == 1) {
+            r = gv / vv;
+        } else if (op == 2) {
+            r = -gv;
+        } else {
+            r = gv * (1.0 - vv * vv);
+        }
+        o[i] = (float)r;
+    }
+
+    PyBuffer_Release(&g_buf);
+    PyBuffer_Release(&v_buf);
+    return res;
+}
+
 /* --- row reduction ------------------------------------------------------ */
 /* reduce_rows(g, rows, cols) -> bytes
  * Column sums of a (rows, cols) float32 grad: out[c] = sum_r g[r*cols+c].
@@ -2254,6 +2425,12 @@ static PyMethodDef DarkcoreMethods[] = {
     {"tanh_grads", darkcore_tanh_grads, METH_VARARGS,
      "tanh_grads(g, out, n) -> bytes: "
      "grad = g * (1 - out^2) for a tanh backward."},
+    {"unary_fwd", darkcore_unary_fwd, METH_VARARGS,
+     "unary_fwd(x, n, op) -> bytes: "
+     "exp (op 0), log (op 1), neg (op 2) or tanh (op 3), elementwise."},
+    {"unary_grads", darkcore_unary_grads, METH_VARARGS,
+     "unary_grads(g, v, n, op) -> bytes: "
+     "g*out (op 0), g/x (op 1), -g (op 2) or g*(1-out^2) (op 3)."},
     {"reduce_rows", darkcore_reduce_rows, METH_VARARGS,
      "reduce_rows(g, rows, cols) -> bytes: column sums of a "
      "(rows, cols) grad, the (m, n) -> (n,) broadcast reduction."},
