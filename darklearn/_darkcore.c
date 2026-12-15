@@ -31,7 +31,8 @@
  * ``Tensor.exp`` / ``log`` / ``__neg__`` / ``tanh`` — the last
  * Python list-comps in the tiny-LM epoch's forward, CrossEntropyLoss
  * and BCELoss live on exp/log) and its grad (``unary_grads``:
- * g*out / g/x / -g / g*(1-out^2) in one call).
+ * g*exp(x) / g/x / -g / g*(1-tanh(x)^2) in one call, recomputed
+ * from the input so the grad keeps the old float64 values).
  * No external libraries, only the C stdlib and the CPython C API.
  *
  * Inputs/outputs cross the boundary as raw float32 bytes: the Python
@@ -1591,17 +1592,25 @@ darkcore_unary_fwd(PyObject *self, PyObject *args)
 /* --- unary elementwise grad --------------------------------------------- */
 /* unary_grads(g, v, n, op) -> bytes
  * The one grad a unary backward needs, given the upstream grad G
- * and a saved value V (both flat row-major, n elements), op:
- * 0=exp (v is the exp output: grad = g * out), 1=log (v is the
- * input: grad = g / x), 2=neg (v is ignored, the caller passes g
- * itself: grad = -g), 3=tanh (v is the tanh output:
- * grad = g * (1 - out^2)). Each element is computed in double
- * and stored as float32 — the same rounding as the Python loops
- * in ``Tensor.exp`` / ``log`` / ``__neg__`` / ``tanh``'s ``_bw``,
- * so results match bit-for-bit. For op 1 the caller guarantees
- * v > 0 (the forward already raised for x <= 0), so no
- * division-by-zero check is needed here. Zero-size inputs return
- * empty bytes.
+ * and the saved INPUT V (both flat row-major, n elements), op:
+ * 0=exp (grad = g * exp(x)), 1=log (grad = g / x), 2=neg (v is
+ * ignored, the caller passes g itself: grad = -g), 3=tanh
+ * (grad = g * (1 - tanh(x)^2)). The grad is recomputed from the
+ * input on purpose: the old Python ``_bw`` closures closed over
+ * the forward's float64 list (``math.exp`` / ``math.tanh`` in
+ * double), and reading the stored float32 output instead moves
+ * the grad by 1 ulp — which moved train_tiny_lm's trajectory
+ * (12 epochs / 0.4000 -> 11 / 0.5588) when this kernel first
+ * read the output. Recomputing from the input gives exactly the
+ * old values (same libm call on the same float32 input, in
+ * double, stored as float32), so the Day 25 trajectory standard
+ * holds. Each element is computed in double and stored as
+ * float32 — the same rounding as the Python loops in
+ * ``Tensor.exp`` / ``log`` / ``__neg__`` / ``tanh``'s ``_bw``,
+ * so C and Python agree bit-for-bit. For op 1 the caller
+ * guarantees v > 0 (the forward already raised for x <= 0), so
+ * no division-by-zero check is needed here. Zero-size inputs
+ * return empty bytes.
  */
 static PyObject *
 darkcore_unary_grads(PyObject *self, PyObject *args)
@@ -1650,13 +1659,14 @@ darkcore_unary_grads(PyObject *self, PyObject *args)
         double vv = (double)v[i];
         double r;
         if (op == 0) {
-            r = gv * vv;
+            r = gv * exp(vv);
         } else if (op == 1) {
             r = gv / vv;
         } else if (op == 2) {
             r = -gv;
         } else {
-            r = gv * (1.0 - vv * vv);
+            double tv = tanh(vv);
+            r = gv * (1.0 - tv * tv);
         }
         o[i] = (float)r;
     }
@@ -2430,7 +2440,7 @@ static PyMethodDef DarkcoreMethods[] = {
      "exp (op 0), log (op 1), neg (op 2) or tanh (op 3), elementwise."},
     {"unary_grads", darkcore_unary_grads, METH_VARARGS,
      "unary_grads(g, v, n, op) -> bytes: "
-     "g*out (op 0), g/x (op 1), -g (op 2) or g*(1-out^2) (op 3)."},
+     "g*exp(x) (op 0), g/x (op 1), -g (op 2) or g*(1-tanh(x)^2) (op 3), v is the input."},
     {"reduce_rows", darkcore_reduce_rows, METH_VARARGS,
      "reduce_rows(g, rows, cols) -> bytes: column sums of a "
      "(rows, cols) grad, the (m, n) -> (n,) broadcast reduction."},

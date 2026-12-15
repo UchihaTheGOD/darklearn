@@ -47,6 +47,8 @@ try:
     from .darkcore import narrow_fwd_c as _narrow_fwd_c
     from .darkcore import accum_into_c as _accum_into_c
     from .darkcore import sum_all_c as _sum_all_c
+    from .darkcore import unary_fwd_c as _unary_fwd_c
+    from .darkcore import unary_grads_c as _unary_grads_c
 except Exception:  # pragma: no cover - C core missing / old build
     _C_AVAILABLE = False
     _matmul_t_c = None
@@ -69,6 +71,8 @@ except Exception:  # pragma: no cover - C core missing / old build
     _narrow_fwd_c = None
     _accum_into_c = None
     _sum_all_c = None
+    _unary_fwd_c = None
+    _unary_grads_c = None
 
 # Exact-tanh GELU constants (Day 23): the same values as
 # ``darkcore._GELU_C`` / ``_GELU_A`` and ``nn.GELU``. Defined here
@@ -819,16 +823,29 @@ class Tensor:
         return out
 
     def __neg__(self):
-        # Day 29: array straight to _new (same treatment as exp;
-        # this was 402 constructions/epoch).
-        out = self._new(array("f", [-float(x) for x in self._data]),
-                        self.shape, (self,), "neg", lambda: None)
+        # Day 30: one C call for the forward when built (op 2) —
+        # the Python list comp stays as the fallback (Day 29
+        # already routed the array straight to _new). The backward
+        # passes the grad itself as the ignored ``v`` (op 2 never
+        # reads it).
+        if _C_AVAILABLE:
+            out_flat = _unary_fwd_c(self._data, self.numel, 2)
+        else:
+            out_flat = array("f", [-float(x) for x in self._data])
+        out = self._new(out_flat, self.shape, (self,), "neg", lambda: None)
 
         def _bw():
             if out.grad is not None and self.requires_grad:
-                self._accum(Tensor._from_raw(
-                    array("f", [-float(x) for x in out.grad._data]),
-                    self.shape))
+                if _C_AVAILABLE:
+                    grad = Tensor._from_raw(
+                        _unary_grads_c(out.grad._data, out.grad._data,
+                                       self.numel, 2),
+                        self.shape)
+                else:
+                    grad = Tensor._from_raw(
+                        array("f", [-float(x) for x in out.grad._data]),
+                        self.shape)
+                self._accum(grad)
         out._backward = _bw
         return out
 
@@ -1103,43 +1120,105 @@ class Tensor:
         return out
 
     def tanh(self) -> "Tensor":
-        out_flat = [math.tanh(float(x)) for x in self._data]
+        # Day 30: one C call for the forward when built (op 3) —
+        # the Python list comp stays as the fallback. The backward
+        # recomputes from the saved input (``self._data``), not
+        # from the stored output: the old closure closed over the
+        # forward's float64 list, and reading the float32 output
+        # instead moves the grad by 1 ulp — the same 1-ulp move
+        # that shifted train_tiny_lm's trajectory for exp (see
+        # ``unary_grads``). A bench toggling ``_C_AVAILABLE``
+        # between forward and backward still works (the gelu
+        # pattern, Day 23). The backward grad is built with
+        # ``_from_raw`` now (the old ``Tensor(g, ...)`` list
+        # construction); the values are the same.
+        if _C_AVAILABLE:
+            out_flat = _unary_fwd_c(self._data, self.numel, 3)
+        else:
+            out_flat = array("f", [math.tanh(float(x)) for x in self._data])
         out = self._new(out_flat, self.shape, (self,), "tanh", lambda: None)
 
         def _bw():
             if out.grad is not None and self.requires_grad:
-                g = [float(gv) * (1.0 - ov * ov)
-                     for gv, ov in zip(out.grad._data, out_flat)]
-                self._accum(Tensor(g, shape=self.shape))
+                if _C_AVAILABLE:
+                    grad = Tensor._from_raw(
+                        _unary_grads_c(out.grad._data, self._data,
+                                       self.numel, 3),
+                        self.shape)
+                else:
+                    # The explicit loop keeps the old formula
+                    # exactly (``tv * tv`` — ``tv ** 2`` can
+                    # differ by 1 ulp through pow()).
+                    g = []
+                    for gv, xv in zip(out.grad._data, self._data):
+                        tv = math.tanh(float(xv))
+                        g.append(float(gv) * (1.0 - tv * tv))
+                    grad = Tensor._from_raw(array("f", g), self.shape)
+                self._accum(grad)
         out._backward = _bw
         return out
 
     def exp(self) -> "Tensor":
-        out_flat = [math.exp(float(x)) for x in self._data]
-        # Day 29: the forward list comp stays (math.exp per element),
-        # but the array is built once in C and _new takes ownership
-        # of it (Day 28) instead of routing the list through
-        # __init__ (this was 402 constructions/epoch).
-        out = self._new(array("f", out_flat), self.shape, (self,),
+        # Day 30: one C call for the forward when built (op 0) —
+        # the Python list comp stays as the fallback (Day 29
+        # already routed the array straight to _new). The kernel
+        # raises the same OverflowError the Python path raises
+        # (``math.exp`` itself, then the ``array('f')``
+        # conversion), so the behaviour is unchanged. The backward
+        # recomputes from the saved input (see tanh): reading the
+        # stored float32 output moved train_tiny_lm's trajectory
+        # (12 epochs / 0.4000 -> 11 / 0.5588) by 1 ulp per grad.
+        if _C_AVAILABLE:
+            out_flat = _unary_fwd_c(self._data, self.numel, 0)
+        else:
+            out_flat = array("f", [math.exp(float(x)) for x in self._data])
+        out = self._new(out_flat, self.shape, (self,),
                         "exp", lambda: None)
 
         def _bw():
             if out.grad is not None and self.requires_grad:
-                g = [float(gv) * ov for gv, ov in zip(out.grad._data, out_flat)]
-                self._accum(Tensor._from_raw(array("f", g), self.shape))
+                if _C_AVAILABLE:
+                    grad = Tensor._from_raw(
+                        _unary_grads_c(out.grad._data, self._data,
+                                       self.numel, 0),
+                        self.shape)
+                else:
+                    grad = Tensor._from_raw(
+                        array("f", [float(gv) * math.exp(float(xv))
+                                    for gv, xv in zip(out.grad._data, self._data)]),
+                        self.shape)
+                self._accum(grad)
         out._backward = _bw
         return out
 
     def log(self) -> "Tensor":
-        out_flat = [math.log(float(x)) for x in self._data]
-        # Day 29: same treatment as exp (402 constructions/epoch).
-        out = self._new(array("f", out_flat), self.shape, (self,),
+        # Day 30: one C call for the forward when built (op 1) —
+        # the Python list comp stays as the fallback (Day 29
+        # already routed the array straight to _new). The kernel
+        # raises the same ValueError ``math.log`` raises for
+        # x <= 0. The backward reads the saved input from
+        # ``self._data`` (already float32, so the C and Python
+        # grads agree bit-for-bit).
+        if _C_AVAILABLE:
+            out_flat = _unary_fwd_c(self._data, self.numel, 1)
+        else:
+            out_flat = array("f", [math.log(float(x)) for x in self._data])
+        out = self._new(out_flat, self.shape, (self,),
                         "log", lambda: None)
 
         def _bw():
             if out.grad is not None and self.requires_grad:
-                g = [float(gv) / float(xv) for gv, xv in zip(out.grad._data, self._data)]
-                self._accum(Tensor._from_raw(array("f", g), self.shape))
+                if _C_AVAILABLE:
+                    grad = Tensor._from_raw(
+                        _unary_grads_c(out.grad._data, self._data,
+                                       self.numel, 1),
+                        self.shape)
+                else:
+                    grad = Tensor._from_raw(
+                        array("f", [float(gv) / float(xv)
+                                    for gv, xv in zip(out.grad._data, self._data)]),
+                        self.shape)
+                self._accum(grad)
         out._backward = _bw
         return out
 

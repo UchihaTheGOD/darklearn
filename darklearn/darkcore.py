@@ -721,14 +721,18 @@ def unary_fwd_c(x, n: int, op: int):
 def unary_grads_c(g, v, n: int, op: int):
     """One unary elementwise grad via the C core.
 
-    ``g`` is the upstream grad, ``v`` the saved value — both flat
-    row-major, ``n`` elements; ``op`` is 0 (exp: ``g * out``,
-    v is the exp output), 1 (log: ``g / x``, v is the input),
-    2 (neg: ``-g``, v is ignored — pass ``g`` itself) or 3
-    (tanh: ``g * (1 - out^2)``, v is the tanh output). Returns an
-    ``array('f')``. One Python->C crossing, computed in double
-    and stored as float32 — matches the Python loops in the
-    ``_bw`` closures to float32 rounding. For op 1 the caller
+    ``g`` is the upstream grad, ``v`` the saved input — both flat
+    row-major, ``n`` elements; ``op`` is 0 (exp: ``g * exp(x)``),
+    1 (log: ``g / x``), 2 (neg: ``-g``, v is ignored — pass ``g``
+    itself) or 3 (tanh: ``g * (1 - tanh(x)^2)``). The grad is
+    recomputed from the input on purpose: the old Python ``_bw``
+    closures closed over the forward's float64 list, and reading
+    the stored float32 output instead moves the grad by 1 ulp —
+    which moved train_tiny_lm's trajectory (12 epochs / 0.4000
+    -> 11 / 0.5588) when the kernel first read the output.
+    Returns an ``array('f')``. One Python->C crossing, computed
+    in double and stored as float32 — matches the Python loops in
+    the ``_bw`` closures to float32 rounding. For op 1 the caller
     guarantees v > 0 (the forward already raised for x <= 0).
     Raises if C is unavailable, or ValueError for an op outside
     0-3.
