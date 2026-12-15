@@ -1232,7 +1232,14 @@ class Tensor:
             else:
                 ex = math.exp(x)
                 out_flat.append(ex / (1.0 + ex))
-        out = self._new(out_flat, self.shape, (self,), "sigmoid", lambda: None)
+        # Day 30: the array is built once in C and _new takes
+        # ownership of it (Day 29 exp treatment) instead of
+        # routing the list through __init__. The backward still
+        # closes over the float64 list — the Day 30 exp lesson:
+        # reading the stored float32 output would move the grad
+        # by 1 ulp.
+        out = self._new(array("f", out_flat), self.shape, (self,),
+                        "sigmoid", lambda: None)
 
         def _bw():
             if out.grad is not None and self.requires_grad:
@@ -1246,7 +1253,11 @@ class Tensor:
         """Elementwise power with a scalar exponent: ``x ** p``."""
         p = float(exponent)
         out_flat = [float(x) ** p for x in self._data]
-        out = self._new(out_flat, self.shape, (self,), "pow", lambda: None)
+        # Day 30: array straight to _new (same treatment as
+        # sigmoid above; the backward reads self._data, not the
+        # forward list, so no float64 closure is affected).
+        out = self._new(array("f", out_flat), self.shape, (self,),
+                        "pow", lambda: None)
 
         def _bw():
             if out.grad is not None and self.requires_grad:
@@ -1265,7 +1276,9 @@ class Tensor:
         Gradient flows to the first argmax position (ties: first wins).
         """
         idx = max(range(self.numel), key=lambda i: float(self._data[i]))
-        out = self._new([float(self._data[idx])], (), (self,), "max", lambda: None)
+        # Day 30: array straight to _new (same treatment as pow).
+        out = self._new(array("f", [float(self._data[idx])]), (),
+                        (self,), "max", lambda: None)
 
         def _bw():
             if out.grad is not None and self.requires_grad:
@@ -1283,7 +1296,10 @@ class Tensor:
         """
         lo, hi = float(min_val), float(max_val)
         out_flat = [min(hi, max(lo, float(x))) for x in self._data]
-        out = self._new(out_flat, self.shape, (self,), "clamp", lambda: None)
+        # Day 30: array straight to _new (same treatment as pow;
+        # the backward reads self._data).
+        out = self._new(array("f", out_flat), self.shape, (self,),
+                        "clamp", lambda: None)
 
         def _bw():
             if out.grad is not None and self.requires_grad:
