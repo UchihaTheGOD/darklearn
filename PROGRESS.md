@@ -4509,3 +4509,225 @@ C GELU grads, forward profile)
    exp sum is also 3.0. The test now asserts the *first* ()
    call is (3.0,) (row 0's max, which precedes that sum) plus
    the one-hot mask and row 1's (0.5,) max.
+
+## Day 30 — 2026-12-15 — v0.1.0-day30 (Month 6 — C unary exp/log/neg/tanh, array-first sigmoid/pow/clamp/max)
+
+### Built
+- C unary elementwise kernels (`darklearn/_darkcore.c`):
+  `unary_fwd(x, n, op)` — op 0=exp, 1=log, 2=neg, 3=tanh, one
+  call, computed in double, stored as float32 (the same
+  rounding as the Python list comps) — and `unary_grads(g, v,
+  n, op)` — the one grad each backward needs. The grads
+  recompute from the saved INPUT (`g*exp(x)`, `g/x`,
+  `-g`, `g*(1-tanh(x)^2)`), not from the stored float32
+  output: see Honest notes for why. Error behaviour matches
+  the Python path exactly: log raises ValueError ("math
+  domain error") for x <= 0, as `math.log` does; exp raises
+  OverflowError ("math range error") only when `math.exp`
+  itself overflows the double (x > ~709) — a finite result
+  above float32 range saturates to inf, as `array('f', ...)`
+  does (the kernel stores INFINITY explicitly rather than
+  casting an out-of-range double to float). Zero-size inputs
+  return empty bytes. Both registered in the method table.
+- `unary_fwd_c` / `unary_grads_c` wrappers in
+  `darklearn/darkcore.py` (op validated 0–3, C-unavailable
+  raises) + exports from `darklearn`; `__version__` bumped to
+  `0.1.0-day30`.
+- `Tensor.exp` / `log` / `__neg__` / `tanh` in
+  `darklearn/tensor.py` go through the kernels when built
+  (imports added to the try block with None fallbacks); the
+  Python list comps stay as the fallback, and a bench
+  toggling `_C_AVAILABLE` between forward and backward still
+  works (the grads read the saved input, never the output —
+  the gelu pattern, Day 23). `tanh`'s backward grad is built
+  with `_from_raw` now (the old `Tensor(g, ...)` list
+  construction); values are the same.
+- Array-first for the remaining list-built forwards
+  (`darklearn/tensor.py`): `sigmoid` / `pow` / `clamp` /
+  `max` pass a fresh `array('f')` to `_new` (Day 29 exp
+  treatment) instead of routing the list through `__init__`.
+  Sigmoid's backward still closes over the float64 list —
+  the Day 30 exp lesson: reading the stored float32 output
+  would move the grad by 1 ulp. `pow` / `clamp` / `max`
+  backwards read `self._data`, so no closure is affected.
+- `examples/bench_backward.py`: unary section — forward +
+  backward of `(x.<op>()).sum()` for exp/log/neg/tanh at
+  (8,16) / (8,64) / (8,384), C vs Python in one process;
+  the log input is shifted to (0.5, 1.5) before timing
+  (`Tensor.rand` gives [0, 1), and log raises on a
+  non-positive value on both paths).
+- README Performance section: Day 30 epoch line + a C-unary
+  bullet (per-op ratios, both 1-ulp traps, the flat epoch).
+- `tests/test_day30.py`: 13 new tests.
+
+### Measured results (2026-12-15, Python 3.12.3, gcc 13.3, local VM)
+- **C unary ops** (`bench_backward.py`, forward+backward per
+  call, same-process A/B): exp **2.11x / 2.91x / 3.27x**,
+  log **2.55x / 3.47x / 5.62x**, neg **1.71x / 2.38x /
+  2.73x**, tanh **2.21x / 2.63x / 3.80x** at (8,16) /
+  (8,64) / (8,384).
+- **Epoch, tiny-LM** (`profile_forward.py`): forward **0.61s
+  (60.8%)**, `loss.backward()` **0.36s (36.1%)**, clip+step
+  0.03s (3.1%), full epoch **1.00s** (Day 29: 0.96s);
+  (`profile_train_step.py`): forward 0.60s (56.5%),
+  backward+clip+step 0.46s (43.5%), epoch **1.06s**;
+  (`profile_backward.py`): forward 0.59s (61.4%), backward
+  0.34s (35.5%), epoch ~0.96s. The phase split is flat vs
+  Day 29 (forward ~62%, backward ~35%); the absolute moved
+  with the VM, so it is not quoted as a speedup.
+- **Audit** (`audit_tensor_churn.py`): **204**
+  constructions/epoch (unchanged from the Day 29 baseline
+  204), detach 51, `_flatten` 504, graph nodes 33,066 —
+  sigmoid/pow/clamp/max are not in the epoch path, and
+  exp/log/neg already used arrays, so no count moves.
+- **Forward machinery** (`profile_forward_machinery.py`):
+  exp 402 calls / 0.89 ms, log 402 / 1.88 ms, neg 402 /
+  1.61 ms per epoch — the unary ops are only ~4.4 ms of the
+  epoch's forward `_new` time, on small per-row shapes
+  (CrossEntropyLoss works row by row: 402 ≈ 51 batches × 8
+  rows), so the 1.7–5.6x per-op win is real but small
+  against the epoch. The forward profile's biggest single
+  own-time is now the `any(...)` genexpr in `_new_raw`
+  (0.095s over 39,447 calls) — the Day 31 lead.
+- **Backward profile** (`profile_backward.py`): no single
+  big sink left — `backward()` itself 0.145s own (the walk),
+  `matmul_t._bw` 0.042s, `_from_raw` 0.076s over 48,960
+  calls, `narrow._bw2` 0.077s over 804 calls.
+- **Tape** (`bench_tape_transformer.py`): Tensor 1.15 ms/step
+  (unchanged), tape 2.39x, gap **0.0000** (Day 29: 1.97x);
+  `bench_tape_vs_tensor.py` deep MLP **1.31x** (Day 29:
+  1.69x), gap 0.0000. Both ratios moved with the VM; the
+  Day 29 decision (tape stays the correctness/reference
+  engine) stands.
+- **Other bench sections re-measured**: zero-d sub 1.06x /
+  1.34x / 1.90x at (16,) / (64,) / (384,) (Day 29: 0.94x /
+  1.41x / 1.78x — same ballpark); clip+Adam **42.43x**
+  (Day 29: ~43x).
+
+### Test results (2026-12-15, Python 3.12.3, local VM)
+- `python3 tests/test_day30.py` — **13/13 PASS**:
+  `test_unary_fwd_c_matches_python`,
+  `test_unary_grads_c_matches_python`,
+  `test_unary_fwd_errors`, `test_unary_zero_size`,
+  `test_unary_forward_uses_c_kernel`,
+  `test_unary_backward_uses_c_kernel`,
+  `test_unary_c_python_parity`,
+  `test_unary_grads_recompute_from_input`,
+  `test_unary_tensor_errors`, `test_unary_gradcheck`,
+  `test_max_gradcheck`,
+  `test_sigmoid_pow_clamp_max_use_new_raw`,
+  `test_sigmoid_values_unchanged`
+- Full suite: **275/275 PASS** (Day 29's 262 + Day 30's 13;
+  every `tests/test_*.py` run individually, all rc=0)
+- `python3 examples/train_mlp.py` — **loss 0.3624 -> 0.0000** (unchanged)
+- `python3 examples/tiny_gpt.py` — **loss 11.2851 -> 0.0001** (unchanged)
+- `python3 examples/generate_text.py` — **greedy reproduces the
+  sentence** (unchanged)
+- `python3 examples/train_tiny_lm.py` — **train 10.1170 ->
+  0.4000 in 12 epochs (best=0.0003), val perplexity 1.00,
+  checkpoint epoch 12, extra val_perplexity
+  1.000250047857813** — the trajectory is bit-identical to
+  Days 25–29 (the Day 25 standard)
+- `python3 examples/bench_backward.py` — **unary 1.71–5.62x;
+  zero-d 1.06–1.90x; clip+Adam 42.43x** (see above)
+- `python3 examples/profile_forward.py` — **epoch 1.00s,
+  forward 60.8%, backward 36.1%** (was 0.96s)
+- `python3 examples/profile_train_step.py` — **epoch 1.06s**
+  (was 0.96s)
+- `python3 examples/profile_backward.py` — **epoch ~0.96s,
+  backward 35.5%** (was 0.94s)
+- `python3 examples/audit_tensor_churn.py` — **204
+  constructions** (unchanged)
+- `python3 examples/profile_forward_machinery.py` — **exp/log/
+  neg 402 calls each, ~4.4 ms total; _new list 0 for all
+  three (all array)** (see above)
+- `python3 examples/bench_tape_transformer.py` — **tape
+  2.39x, gap 0.0000**; `bench_tape_vs_tensor.py` — **deep
+  1.31x, gap 0.0000**
+
+### Honest notes
+- **The grads recompute from the input — and the first version
+  did not.** The first `unary_grads` read the saved output
+  (`g*out`, `g*(1-out^2)`), like the tape's `tanh_grads` does,
+  and `train_tiny_lm` moved: 12 epochs / 0.4000 -> 11 /
+  0.5588. The old Python closures closed over the forward's
+  float64 list, so reading the stored float32 output moves
+  the grad by 1 ulp — and 1 ulp per grad compounds over 11
+  epochs into a different stopping epoch. The kernel now
+  recomputes `exp(x)` / `tanh(x)` from the input in double
+  (same libm call on the same float32 input), and the
+  trajectory is back to 12 epochs / 0.4000 bit-identically.
+  The recompute costs one extra transcendental evaluation
+  per element in backward — the bench says the C path is
+  still 1.7–5.6x faster than the Python list comps, so the
+  trade is worth it. Pinned by
+  `test_unary_grads_recompute_from_input`, which compares the
+  grad against the old float64-list formula directly.
+- **exp does not raise above float32 range — it saturates to
+  inf.** The first kernel raised OverflowError for any exp
+  result above FLT_MAX, on the assumption that
+  `array('f', ...)` raises too. It does not:
+  `array('f', [2.7e43])` is `array('f', [inf])`. The test
+  caught it (`test_unary_tensor_errors` failed on the Python
+  path: exp(100) returned inf, the C path raised). The kernel
+  now raises only where `math.exp` itself overflows the
+  double (x > ~709) and stores INFINITY explicitly for finite
+  results above FLT_MAX. Same class of mistake as Day 28's
+  scalar rounding — an assumed equivalence between the C
+  kernel and the Python path that was not true — caught by
+  the test before anything was pushed.
+- **The epoch did not get faster, and that is the honest
+  result.** The unary ops are 402 small per-row calls each
+  (~4.4 ms of forward `_new` time); a 2–5x win on 4.4 ms is
+  ~3 ms on a ~1s epoch, below the VM's run-to-run variation
+  (0.94–1.06s across the three profilers today). The win is
+  in the ops themselves (the bench), not in the epoch — the
+  same distinction as Days 13/14/21. The remaining forward
+  cost is per-call machinery (`_new_raw`'s `any(...)`
+  genexpr at 0.095s own is now the top single sink), which
+  is the Day 31 lead.
+- **Push notes:** push (1/8) was interrupted by a service
+  restart mid-call; the head stayed at Day 29's `0eed14cc`,
+  so nothing had landed and the retry succeeded as
+  `7257139d` — except the retry first failed because the
+  restart had wiped the /tmp manifest file; manifests now
+  live in `~/workspace/.darklearn-push/` (persistent). Same
+  pattern as Days 6/12/14/15/16/18/21/22/23. No duplicate
+  commits resulted.
+
+### Bugs fixed during Day 30
+1. Real bug (caught by test, before push): the first
+   `unary_fwd` raised OverflowError for exp(100) — the
+   Python path returns inf (`array('f')` saturates). Fixed
+   in the kernel: raise only when `exp()` itself overflows
+   the double (`isinf` check), store INFINITY explicitly
+   for finite results above FLT_MAX.
+2. Real bug (caught by the trajectory check, before push):
+   the first `unary_grads` read the stored float32 output
+   for the exp/tanh grads, moving `train_tiny_lm` 12
+   epochs/0.4000 -> 11/0.5588. Fixed by recomputing the
+   grads from the saved input in double, on both the C and
+   Python paths.
+3. Test-design fix (caught before running): the tanh
+   Python-fallback grad first used `tv ** 2` — `pow()` can
+   differ from `tv * tv` by 1 ulp. The fallback now uses an
+   explicit loop with `tv * tv`, the old formula exactly.
+
+### Day 31 — next tasks (Month 6 — optimise, profile-guided)
+1. `_new_raw` / `_new` requires check: the `any(getattr(p,
+   "requires_grad", False) for p in parents)` genexpr is now
+   the forward profile's biggest single own-time (0.095s over
+   39,447 calls) — try a faster path for the common 1–2 parent
+   arities (direct attribute reads, no generator) + re-profile.
+2. `Tensor._from_raw` in backward: 0.076s own over 48,960 calls
+   in `profile_backward.py` — measure what a slimmer grad
+   construction (fewer attribute writes per call) saves.
+3. `narrow._bw2`: 0.077s own over 804 calls — the biggest
+   per-call backward closure left; profile what it spends the
+   time on (the in-place scatter is Day 28; the remaining cost
+   may be the `_reduce_grad` + `_from_raw` around it).
+4. Re-check the tape ratios (transformer 2.39x, deep MLP 1.31x
+   today vs 1.97x / 1.69x on Day 29 — both moved with the VM);
+   no tape speed work unless a use case needs it (Day 29
+   decision stands).
+5. Write Day 31 entry in this file. Keep each slice to its own small commit.

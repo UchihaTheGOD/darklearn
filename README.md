@@ -302,6 +302,40 @@ controlled ones.
   Backward's walk now skips non-requiring subtrees (topo
   876 -> 820 nodes/batch, 0 grad mismatches — a cleanup,
   not a speedup: the batch time is 1.006x, noise).
+  **Day 30:** the epoch is **1.00s**
+  (`profile_forward.py`: forward 0.61s, 60.8%, backward
+  0.36s, 36.1%, clip+step 0.03s, 3.1%) and **1.06s**
+  (`profile_train_step.py`: forward 0.60s, 56.5%,
+  backward+clip+step 0.46s) — flat vs Day 29's 0.96s
+  within VM variation, not a speedup claim: the unary ops
+  are only ~4.4 ms of the epoch's forward `_new` time
+  (exp/log/neg 402 calls each, on small per-row shapes —
+  CrossEntropyLoss works row by row), so the 1.7–5.6x
+  per-op win below is real but small against the epoch.
+  Audit unchanged at **204** constructions/epoch
+  (sigmoid/pow/clamp/max are not in the epoch path).
+  Tape ratios moved with the VM (transformer 2.39x, deep
+  MLP 1.31x; Day 29: 1.97x / 1.69x), final-loss gaps still
+  0.0000.
+- **C unary exp/log/neg/tanh** (Day 30): one C call per
+  op forward (`unary_fwd`: exp / log / neg / tanh) and one
+  per grad (`unary_grads`), computed in double, stored
+  float32. `bench_backward.py`: forward+backward per call
+  **1.71–5.62x** (exp 2.11–3.27x, log 2.55–5.62x, neg
+  1.71–2.73x, tanh 2.21–3.80x). Two 1-ulp traps, both
+  caught the same day: the grads recompute from the saved
+  *input* (`g*exp(x)`, `g*(1-tanh(x)^2)`), not from the
+  stored float32 output — reading the output moved
+  `train_tiny_lm` 12 epochs/0.4000 -> 11/0.5588, and the
+  recompute restores the Day 25 trajectory bit-identically
+  (12 epochs, best=0.0003, 0.4000, ppl 1.00); and exp
+  saturates to inf above float32 range instead of raising
+  (`array('f', [2.7e43])` is inf, it does not raise) — the
+  kernel raises OverflowError only where `math.exp` itself
+  overflows the double. The remaining list-built forwards
+  (sigmoid/pow/clamp/max) now pass a fresh array to `_new`
+  (Day 29 exp treatment); sigmoid's backward still closes
+  over the float64 list for the same 1-ulp reason.
 - **C row-reduction** (Day 21): one C call for the column sums a
   broadcast grad reduction needs (`reduce_rows`: out[c] =
   sum_r g[r*cols+c], double accumulation in row order).
