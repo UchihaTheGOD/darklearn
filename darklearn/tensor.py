@@ -1162,12 +1162,14 @@ class Tensor:
         # Day 30: one C call for the forward when built (op 0) —
         # the Python list comp stays as the fallback (Day 29
         # already routed the array straight to _new). The kernel
-        # raises the same OverflowError the Python path raises
-        # (``math.exp`` itself, then the ``array('f')``
-        # conversion), so the behaviour is unchanged. The backward
-        # recomputes from the saved input (see tanh): reading the
-        # stored float32 output moved train_tiny_lm's trajectory
-        # (12 epochs / 0.4000 -> 11 / 0.5588) by 1 ulp per grad.
+        # raises OverflowError only where ``math.exp`` itself does
+        # (x > ~709); a finite result above float32 range
+        # saturates to inf on both paths (``array('f')`` does not
+        # raise — first assumed otherwise, corrected by test).
+        # The backward recomputes from the saved input (see tanh):
+        # reading the stored float32 output moved train_tiny_lm's
+        # trajectory (12 epochs / 0.4000 -> 11 / 0.5588) by 1 ulp
+        # per grad.
         if _C_AVAILABLE:
             out_flat = _unary_fwd_c(self._data, self.numel, 0)
         else:

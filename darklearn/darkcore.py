@@ -701,9 +701,10 @@ def unary_fwd_c(x, n: int, op: int):
     stored as float32 — matches the Python list comps in
     ``Tensor.exp`` / ``log`` / ``__neg__`` / ``tanh`` to float32
     rounding. Error behaviour matches the Python path: log raises
-    ValueError for x <= 0, exp raises OverflowError when the
-    result would not fit in float32 (the C kernel raises both
-    itself, so the wrapper needs no pre-scan). Raises if C is
+    ValueError for x <= 0, exp raises OverflowError only when
+    ``math.exp`` itself overflows the double (x > ~709) — a finite
+    result above float32 range saturates to inf, as ``array('f')``
+    does (the kernel stores INFINITY there). Raises if C is
     unavailable, or ValueError for an op outside 0-3.
     """
     if not C_AVAILABLE:

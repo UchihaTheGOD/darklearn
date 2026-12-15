@@ -1517,11 +1517,14 @@ darkcore_tanh_grads(PyObject *self, PyObject *args)
  * Error behaviour matches the Python path exactly, so the C
  * kernel can replace it with no behaviour change: log raises
  * ValueError ("math domain error") for x <= 0, as ``math.log``
- * does; exp raises OverflowError ("math range error") when the
- * result would not fit in float32 — the Python path raises the
- * same OverflowError, either from ``math.exp`` itself (x > ~709)
- * or from the ``array('f', ...)`` conversion (x in (88.7, 709]).
- * tanh and neg cannot fail. Zero-size inputs return empty bytes.
+ * does; exp raises OverflowError ("math range error") only when
+ * ``math.exp`` itself overflows the double (x > ~709.78) — for
+ * x in (88.7, 709.78] the double result is finite but above
+ * float32 range, and ``array('f', ...)`` saturates it to inf
+ * instead of raising, so the kernel stores INFINITY there too
+ * (an explicit check, not a float cast of an out-of-range
+ * double). tanh and neg cannot fail. Zero-size inputs return
+ * empty bytes.
  * Needs libm (exp/log/tanh); build_c.py links -lm.
  */
 static PyObject *
@@ -1563,12 +1566,20 @@ darkcore_unary_fwd(PyObject *self, PyObject *args)
         double r;
         if (op == 0) {
             r = exp(xv);
-            if (r > (double)FLT_MAX) {
+            if (isinf(r)) {
+                /* math.exp raises OverflowError here (x > ~709);
+                 * free the output first, like the log branch. */
                 Py_DECREF(out);
                 PyBuffer_Release(&x_buf);
                 PyErr_SetString(PyExc_OverflowError, "math range error");
                 return NULL;
             }
+            /* Finite but above float32 range: array('f', ...)
+             * saturates to inf (it does not raise), so store
+             * INFINITY explicitly rather than casting an
+             * out-of-range double to float. */
+            o[i] = (r > (double)FLT_MAX) ? (float)INFINITY : (float)r;
+            continue;
         } else if (op == 1) {
             if (xv <= 0.0) {
                 Py_DECREF(out);
