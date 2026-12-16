@@ -530,6 +530,64 @@ def _time_fused_sgd(sizes, momentum, weight_decay, reps, use_c):
     return (time.perf_counter() - t0) / reps * 1000.0
 
 
+def _time_machinery(reps):
+    """Day 31 per-call machinery, ns/call, old form vs new.
+
+    The requires-grad check every ``_new``/``_new_raw`` runs
+    (39,447 calls/epoch; the genexpr was the Day 30 forward
+    profile's biggest own-time at 0.095s): the pre-Day-31
+    ``any(getattr(p, "requires_grad", False) for p in parents)``
+    reproduced inline here vs ``tensor._any_requires``. Plus the
+    current ``_new_raw`` / ``_from_raw`` construction cost (fresh
+    2-element array each call, allocation included) and one
+    ``narrow`` forward+backward at the epoch shape (8,16)->(8,4).
+    """
+    a = Tensor([1.0, 2.0], requires_grad=True)
+    b = Tensor([3.0, 4.0])
+    bw = lambda: None
+    cases = [
+        ("requires check, 1 parent",
+         lambda: any(getattr(p, "requires_grad", False)
+                     for p in (a,)),
+         lambda: tensor_mod._any_requires((a,))),
+        ("requires check, 2 parents",
+         lambda: any(getattr(p, "requires_grad", False)
+                     for p in (b, a)),
+         lambda: tensor_mod._any_requires((b, a))),
+        ("_new_raw (2 elems)", None,
+         lambda: a._new_raw(array("f", [1.0, 2.0]), (2,), (a,),
+                            "op", bw)),
+        ("_from_raw (2 elems)", None,
+         lambda: Tensor._from_raw(array("f", [1.0, 2.0]), (2,))),
+    ]
+    out = []
+    for name, old, new in cases:
+        row = [name, None, None]
+        for i, fn in ((1, old), (2, new)):
+            if fn is None:
+                continue
+            best = None
+            for _ in range(5):
+                t0 = time.perf_counter()
+                for _ in range(reps):
+                    fn()
+                dt = (time.perf_counter() - t0) / reps * 1e9
+                best = dt if best is None else min(best, dt)
+            row[i] = best
+        out.append(tuple(row))
+    x = Tensor.randn((8, 16), seed=1, requires_grad=True)
+    best = None
+    for _ in range(5):
+        t0 = time.perf_counter()
+        for _ in range(reps // 10):
+            x.zero_grad()
+            x.narrow(1, 4, 4).sum().backward()
+        dt = (time.perf_counter() - t0) / (reps // 10) * 1e9
+        best = dt if best is None else min(best, dt)
+    out.append(("narrow (8,16)->(8,4) fwd+bw", None, best))
+    return out
+
+
 def main():
     print("tape backward ((a*b + c).relu() @ W).sum():")
     print(f"  {'shape':>18} {'ms/step':>9} {'vs baseline':>12}")
@@ -948,6 +1006,14 @@ def main():
             optim_mod._C_AVAILABLE = True
         print(f"  C {ms_c:.3f}  Python {ms_py:.3f}  "
               f"{ms_py / ms_c:.2f}x")
+    print("\nper-call machinery (ns/call, Day 31 old vs new):")
+    print(f"  {'case':>34} {'old':>9} {'new':>9} {'speedup':>8}")
+    for name, ns_old, ns_new in _time_machinery(50000):
+        if ns_old is None:
+            print(f"  {name:>34} {'-':>9} {ns_new:>9.0f} {'-':>8}")
+        else:
+            print(f"  {name:>34} {ns_old:>9.0f} {ns_new:>9.0f} "
+                  f"{ns_old / ns_new:>7.2f}x")
     print("OK — backward benchmark complete.")
 
 
