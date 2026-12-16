@@ -1701,47 +1701,50 @@ class Tensor:
     def __getitem__(self, idx):
         # Row indexing for 2-d, element indexing for 1-d. Returns a Tensor.
         # Preserves the autograd graph: grad flows back to the sliced row.
+        # Day 31: same machinery treatment as narrow — the backward
+        # closure is defined before ``out`` and passed straight to
+        # ``_new`` (no placeholder lambda), shape/numel are captured
+        # locals, and the zeroed grad array is ``array("f", [0.0]) *
+        # numel``. This ``_bw2`` (804 calls/epoch, the CrossEntropy
+        # row gather) is the closure Day 30's profile note meant;
+        # narrow's own ``_bw2`` runs 6,432 calls/epoch.
         if len(self.shape) == 1:
-            i = idx if idx >= 0 else idx + self.shape[0]
-            # Day 29: the 1-element list went through __init__ — a
-            # fresh 1-element array goes straight to _new_raw via
-            # _new (Day 28 ownership).
-            out = self._new(array("f", [float(self._data[i])]), (),
-                            (self,), "getitem", lambda: None)
+            shape = self.shape
+            n = shape[0]
+            i = idx if idx >= 0 else idx + n
 
             def _bw1():
                 if out.grad is not None and self.requires_grad:
-                    # Day 23: same _from_raw treatment as narrow
-                    # (Day 22) — the grad array is built directly,
-                    # the Tensor.__init__ call goes (this was 804
-                    # constructions/epoch). The array is fresh, so
-                    # _accum may take ownership (Day 14 rule).
-                    g = array("f", bytes(4 * self.numel))
+                    # Day 23: grad array built directly + _from_raw
+                    # (no Tensor.__init__); fresh, so _accum may
+                    # take ownership (Day 14 rule).
+                    g = array("f", [0.0]) * n
                     g[i] = float(out.grad._data[0])
-                    self._accum(Tensor._from_raw(g, self.shape))
-            out._backward = _bw1
+                    self._accum(Tensor._from_raw(g, shape))
+
+            # Day 29: a fresh 1-element array goes straight to
+            # _new_raw via _new (Day 28 ownership).
+            out = self._new(array("f", [float(self._data[i])]), (),
+                            (self,), "getitem", _bw1)
             return out
         if len(self.shape) == 2:
-            rows, cols = self.shape
+            shape = self.shape
+            rows, cols = shape
+            numel = rows * cols
             r = idx if idx >= 0 else idx + rows
             start = r * cols
-            # Day 29: the row slice is already a fresh array('f')
-            # copy (C) — _new takes ownership of it instead of
-            # list() + __init__ (this was 804 constructions/epoch,
-            # the biggest remaining getitem site).
-            out = self._new(self._data[start:start + cols], (cols,),
-                            (self,), "getitem", lambda: None)
 
             def _bw2():
                 if out.grad is not None and self.requires_grad:
-                    # Day 23: same _from_raw treatment as _bw1
-                    # (the 2-d scatter keeps its index loops; only
-                    # the Tensor.__init__ call is removed).
-                    g = array("f", bytes(4 * self.numel))
+                    g = array("f", [0.0]) * numel
                     for c in range(cols):
                         g[start + c] = float(out.grad._data[c])
-                    self._accum(Tensor._from_raw(g, self.shape))
-            out._backward = _bw2
+                    self._accum(Tensor._from_raw(g, shape))
+
+            # Day 29: the row slice is already a fresh array('f')
+            # copy (C) — _new takes ownership of it.
+            out = self._new(self._data[start:start + cols], (cols,),
+                            (self,), "getitem", _bw2)
             return out
         raise ValueError("getitem only supports 1-d / 2-d on Day 1")
 
@@ -1754,7 +1757,9 @@ class Tensor:
         """
         if len(self.shape) != 2:
             raise ValueError("gather_rows only supports 2-d tensors")
-        rows, cols = self.shape
+        shape = self.shape
+        rows, cols = shape
+        numel = rows * cols
         idxs = [int(i) for i in indices]
         for i in idxs:
             if not 0 <= i < rows:
@@ -1764,25 +1769,24 @@ class Tensor:
         for i in idxs:
             start = i * cols
             out_flat.extend(float(x) for x in self._data[start:start + cols])
-        # Day 29: array straight to _new (this was 402
-        # constructions/epoch); the list comp stays.
-        out = self._new(array("f", out_flat), (len(idxs), cols), (self,),
-                        "gather_rows", lambda: None)
 
         def _bw():
             if out.grad is not None and self.requires_grad:
-                # Day 24: same _from_raw treatment as narrow /
-                # getitem (Days 22/23) — the grad scatter is built
-                # as a zeroed array directly, so the Tensor.__init__
-                # call goes (this was 402 constructions/epoch).
-                # The array is fresh, so _accum may take ownership
-                # of it (Day 14 rule).
-                g = array("f", bytes(4 * self.numel))
+                # Day 24: grad scatter built as a zeroed array
+                # directly + _from_raw; fresh, so _accum may take
+                # ownership (Day 14 rule). Day 31: captured
+                # shape/numel locals, mul-zeroed array, and the
+                # closure passed straight to _new (no placeholder).
+                g = array("f", [0.0]) * numel
                 for r, i in enumerate(idxs):
                     for c in range(cols):
                         g[i * cols + c] += float(out.grad._data[r * cols + c])
-                self._accum(Tensor._from_raw(g, self.shape))
-        out._backward = _bw
+                self._accum(Tensor._from_raw(g, shape))
+
+        # Day 29: array straight to _new (this was 402
+        # constructions/epoch); the list comp stays.
+        out = self._new(array("f", out_flat), (len(idxs), cols), (self,),
+                        "gather_rows", _bw)
         return out
 
     def narrow(self, dim: int, start: int, length: int) -> "Tensor":
@@ -1800,9 +1804,11 @@ class Tensor:
         ``lambda: None`` built and then overwritten — and
         shape/numel are captured locals instead of ``self.shape``
         / the ``self.numel`` property (a ``_numel`` loop) on every
-        backward call. ``narrow._bw2`` was backward's biggest
-        per-call closure on Day 30 (0.077s own over 804 calls);
-        most of that is the zeroed grad array + C scatter, which
+        backward call. (Day 30's note called this backward's
+        biggest per-call closure at 804 calls — that ``_bw2``
+        was actually ``__getitem__``'s; narrow's runs 6,432
+        calls/epoch.) Most of the cost is the zeroed grad
+        array + C scatter, which
         stay — this only removes the machinery around them. The
         zeroed array is ``array("f", [0.0]) * numel``: measured
         354 vs 427 ns at numel=128 and 377 vs 467 ns at 256

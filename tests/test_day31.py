@@ -205,6 +205,35 @@ def test_machinery_gradcheck_ops():
     print("test_machinery_gradcheck_ops OK")
 
 
+def test_getitem_backward_machinery():
+    # Day 31 slice 6: the 804-call _bw2 was getitem's, not narrow's.
+    x = Tensor.randn((8, 16), seed=7, requires_grad=True)
+    row = x[3]
+    assert row.shape == (16,) and row._backward.__name__ == "_bw2"
+    assert _flat(row) == _flat(x)[3 * 16:4 * 16]
+    row.sum().backward()
+    g = _flat(x.grad)
+    assert g[:3 * 16] == [0.0] * 48
+    assert g[3 * 16:4 * 16] == [1.0] * 16
+    assert g[4 * 16:] == [0.0] * 64
+    y = Tensor([1.0, 2.0, 3.0], requires_grad=True)
+    assert y[-1]._backward.__name__ == "_bw1"
+    y[1].backward()
+    assert _flat(y.grad) == [0.0, 1.0, 0.0]
+    print("test_getitem_backward_machinery OK")
+
+
+def test_gather_rows_backward_machinery():
+    e = Tensor.randn((10, 4), seed=8, requires_grad=True)
+    out = e.gather_rows([2, 2, 5])
+    assert out.shape == (3, 4) and out._backward.__name__ == "_bw"
+    out.sum().backward()
+    # Row used twice gets the sum of both grads.
+    assert [list(e.grad._data)[i * 4] for i in range(10)] == \
+        [0.0, 0.0, 2.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0]
+    print("test_gather_rows_backward_machinery OK")
+
+
 if __name__ == "__main__":
     test_any_requires_arities()
     test_any_requires_returns_real_bool()
@@ -218,4 +247,6 @@ if __name__ == "__main__":
     test_narrow_no_grad_cases()
     test_narrow_gradcheck()
     test_machinery_gradcheck_ops()
-    print("12/12 Day 31 tests passed")
+    test_getitem_backward_machinery()
+    test_gather_rows_backward_machinery()
+    print("14/14 Day 31 tests passed")
