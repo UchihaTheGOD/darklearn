@@ -317,6 +317,35 @@ controlled ones.
   Tape ratios moved with the VM (transformer 2.39x, deep
   MLP 1.31x; Day 29: 1.97x / 1.69x), final-loss gaps still
   0.0000.
+  **Day 31:** per-call machinery, not kernels. The
+  requires-grad check in `_new`/`_new_raw` was
+  `any(getattr(p, "requires_grad", False) for p in parents)`
+  — a generator per op, the Day 30 forward profile's
+  biggest own-time (0.095s over 39,447 calls). Every op
+  passes 1 or 2 parents, so `_any_requires` reads the
+  attribute directly for those arities: **327 -> 122 ns**
+  (1 parent), **388 -> 162 ns** (2 parents) isolated;
+  `bench_backward.py` machinery section 323 -> 149 ns /
+  388 -> 192 ns. `_new_raw` now builds the node directly
+  instead of via `_from_raw` (whose leaf defaults were all
+  overwritten — half the attribute writes thrown away):
+  **1,252 -> ~760 ns/call**. `narrow` / `__getitem__` /
+  `gather_rows` backwards pass their closure straight to
+  `_new` (no placeholder lambda), capture shape/numel as
+  locals, and zero the grad array with
+  `array("f", [0.0]) * numel` (354 vs 427 ns at 128).
+  Correction: Day 30's "narrow._bw2, 804 calls" was
+  `__getitem__`'s `_bw2`; narrow's runs 6,432 calls/epoch.
+  Epoch **0.83–0.85s** today vs 0.85s measured before the
+  changes the same morning — flat within VM variation, so
+  the win is quoted per call, not per epoch; the genexpr
+  is gone from the forward profile's top 18 and `_new_raw`
+  cumulative fell 0.192s -> 0.127s in cProfile. Audit
+  still **204**, `train_tiny_lm` trajectory bit-identical
+  (12 epochs, 10.1170 -> 0.4000, ppl 1.00). Tape ratios
+  transformer 2.24x, deep MLP 1.28x, gaps 0.0000 — the
+  Day 29 decision (tape = correctness/reference engine)
+  stands.
 - **C unary exp/log/neg/tanh** (Day 30): one C call per
   op forward (`unary_fwd`: exp / log / neg / tanh) and one
   per grad (`unary_grads`), computed in double, stored
