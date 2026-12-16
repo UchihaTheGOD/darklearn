@@ -415,13 +415,28 @@ class Tensor:
 
     def _new_raw(self, data, shape, parents, op, backward_fn) -> "Tensor":
         """``_new`` for a fresh ``array('f')`` the caller owns (a C
-        kernel result): takes ownership via ``_from_raw`` instead of
-        ``__init__``'s dispatch + copy, then records the graph node.
+        kernel result): takes ownership of the array instead of
+        ``__init__``'s dispatch + copy, and records the graph node.
         Day 27: ``narrow``'s forward is 6,432 constructions/epoch
         and the copy was part of its 0.376s. Never pass a live array
-        another Tensor references (see ``_from_raw``)."""
-        out = Tensor._from_raw(data, shape)
+        another Tensor references (see ``_from_raw``).
+
+        Day 31: built directly instead of via ``_from_raw`` —
+        ``_from_raw`` wrote the leaf defaults (requires_grad=False,
+        _prev=(), _op="", _backward=_noop_backward) and this method
+        then overwrote all four, so half the attribute writes were
+        thrown away on the forward path's hottest constructor
+        (39,447 calls/epoch). Writing each attribute once:
+        939 -> ~760 ns/call measured (with Day 31 slice 1's
+        ``_any_requires``; the pre-Day-31 form was 1,252 ns).
+        ``_from_raw`` itself stays for grad leaves, where the
+        defaults are the final values."""
+        out = object.__new__(Tensor)
+        out._data = data
+        out.shape = tuple(shape)
         out.requires_grad = _any_requires(parents)
+        out.grad = None
+        out._grad_shared = False
         out._prev = tuple(parents)
         out._op = op
         out._backward = backward_fn
