@@ -93,6 +93,28 @@ def _noop_backward():
     return None
 
 
+def _any_requires(parents) -> bool:
+    """True when any parent Tensor requires grad (Day 31).
+
+    Every op passes 1 or 2 parents (only ``cat`` passes more), so
+    the common arities read the attribute directly instead of
+    building a generator for ``any(getattr(...))`` — that genexpr
+    was the forward profile's biggest single own-time on Day 30
+    (0.095s over 39,447 ``_new_raw`` calls). Measured: 327 -> 122 ns
+    for 1 parent, 388 -> 162 ns for 2 (helper call included).
+    Parents are always Tensors (every ``_new``/``_new_raw`` caller
+    passes ``(self,)`` / ``(self, other)`` / ``tuple(tensors)``),
+    so no ``getattr`` default is needed; ``bool()`` keeps the
+    return a real bool even if a user assigned a truthy value.
+    """
+    if len(parents) == 1:
+        return bool(parents[0].requires_grad)
+    if len(parents) == 2:
+        return bool(parents[0].requires_grad
+                    or parents[1].requires_grad)
+    return any(p.requires_grad for p in parents)
+
+
 def _numel(shape: Sequence[int]) -> int:
     n = 1
     for s in shape:
@@ -385,7 +407,7 @@ class Tensor:
             # fresh; never pass a live array another Tensor
             # references (see _from_raw). Lists take the old path.
             return self._new_raw(flat, shape, parents, op, backward_fn)
-        requires = any(getattr(p, "requires_grad", False) for p in parents)
+        requires = _any_requires(parents)
         out = Tensor(flat, shape=shape, requires_grad=requires,
                      _prev=tuple(parents), _op=op)
         out._backward = backward_fn
@@ -399,8 +421,7 @@ class Tensor:
         and the copy was part of its 0.376s. Never pass a live array
         another Tensor references (see ``_from_raw``)."""
         out = Tensor._from_raw(data, shape)
-        out.requires_grad = any(getattr(p, "requires_grad", False)
-                                for p in parents)
+        out.requires_grad = _any_requires(parents)
         out._prev = tuple(parents)
         out._op = op
         out._backward = backward_fn
