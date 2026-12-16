@@ -4731,3 +4731,167 @@ C GELU grads, forward profile)
    no tape speed work unless a use case needs it (Day 29
    decision stands).
 5. Write Day 31 entry in this file. Keep each slice to its own small commit.
+
+## Day 31 — 2026-12-16 — v0.1.0-day31 (Month 6 — per-call machinery)
+
+### Built
+- `_any_requires(parents)` in `darklearn/tensor.py`: the
+  requires-grad check in `_new` / `_new_raw` was
+  `any(getattr(p, "requires_grad", False) for p in parents)` — a
+  generator built per op, the Day 30 forward profile's biggest
+  single own-time (0.095s over 39,447 `_new_raw` calls; today's
+  pre-change profile: genexpr 0.082s + `any` 0.015s). Every op
+  passes 1 or 2 parents (only `cat` passes more), so the common
+  arities read `.requires_grad` directly; parents are always
+  Tensors, so no `getattr` default is needed, and `bool()` keeps
+  a real bool even if a user assigned a truthy value.
+- `_new_raw` builds the graph node directly (`object.__new__` +
+  each attribute written once) instead of via `_from_raw`, whose
+  leaf defaults (requires_grad=False, _prev=(), _op="",
+  _backward=_noop_backward) were then all overwritten — half the
+  attribute writes on the hottest constructor were thrown away.
+  `_from_raw` stays for grad leaves, where the defaults are final.
+- `narrow` / `__getitem__` / `gather_rows` backwards: the closure
+  is defined before `out` exists (it reads `out` at backward
+  time) and passed straight to `_new`/`_new_raw` — no placeholder
+  `lambda: None` built and overwritten — shape/numel are captured
+  locals instead of `self.shape` / the `self.numel` property (a
+  `_numel` loop) per backward call, and the zeroed grad array is
+  `array("f", [0.0]) * numel`.
+- `examples/bench_backward.py`: machinery section — the
+  pre-Day-31 genexpr reproduced inline vs `_any_requires`, plus
+  current `_new_raw` / `_from_raw` / narrow fwd+bw costs.
+- `tests/test_day31.py`: 14 new tests. `__version__` bumped to
+  `0.1.0-day31`. README Performance: Day 31 entry.
+
+### Measured results (2026-12-16, Python 3.12.3, local VM)
+- **Requires check**: 327 -> **122 ns** (1 parent), 388 ->
+  **162 ns** (2 parents) isolated, helper call included;
+  in-bench (`bench_backward.py`, lambda wrapper included)
+  323 -> 149 ns / 388 -> 192 ns.
+- **`_new_raw`**: 1,252 ns/call pre-Day-31 -> 939 after slice 1
+  -> **~760 ns** after direct construction (fresh 2-element
+  array allocation included; bench section: ~733 ns).
+  `_from_raw` ~626 ns in-bench.
+- **Zeroed grad array**: `array("f", [0.0]) * n` 354 vs 427 ns
+  at n=128, 377 vs 467 ns at n=256 against
+  `array("f", bytes(4*n))` (slower at n=64, not an epoch shape).
+- **narrow fwd+bw** (8,16)->(8,4): 14.13 -> **13.85 us**
+  isolated; ~16.6 us in the bench section's loop form.
+- **Epoch, tiny-LM**: pre-change baseline measured this morning
+  **0.85s** (`profile_forward.py`: forward 0.53s 61.8%,
+  backward 0.30s 35.2%); after: **0.83s** (forward 0.55s
+  66.7%, backward 0.25s 30.2%) and `profile_backward.py`
+  **0.85s** (forward 63.8%, backward 33.3%). Flat within VM
+  variation — the win is quoted per call, not per epoch. In
+  cProfile the genexpr/`any` are gone from the forward top 18
+  and `_new_raw` cumulative fell 0.192s -> 0.127s (own 0.087s
+  over 39,447 calls, now including the helper).
+- **Backward profile**: `backward()` itself 0.127s own (the
+  walk) is still the top sink; getitem `_bw2` 0.056s own over
+  804 calls (the Python scatter loop over 384-wide rows — the
+  remaining cost there is the loop, not machinery);
+  `_from_raw` 0.025s own over 48,960 calls; narrow `_bw2`
+  0.015s own over 6,432 calls.
+- **Audit** (`audit_tensor_churn.py`): **204** constructions/
+  epoch (unchanged), detach 51, `_flatten` 504, graph nodes
+  33,066.
+- **Tape** (Day 31 task 4 re-check): transformer ratio
+  **2.24x** (Tensor 1.00 ms/step, tape 2.24), deep MLP
+  **1.28x**, final-loss gaps **0.0000** both. Day 30: 2.39x /
+  1.31x; Day 29: 1.97x / 1.69x — ratios move with the VM, the
+  Day 29 decision (tape stays the correctness/reference
+  engine, no tape speed work in the daily cadence) stands.
+
+### Test results (2026-12-16, Python 3.12.3, local VM)
+- `python3 tests/test_day31.py` — **14/14 PASS**:
+  `test_any_requires_arities`,
+  `test_any_requires_returns_real_bool`,
+  `test_requires_propagation_through_ops`,
+  `test_new_raw_direct_construction`,
+  `test_from_raw_defaults_unchanged`,
+  `test_new_list_path_still_works`,
+  `test_narrow_backward_is_the_real_closure`,
+  `test_narrow_values_and_grads_c`,
+  `test_narrow_values_and_grads_python`,
+  `test_narrow_no_grad_cases`, `test_narrow_gradcheck`,
+  `test_machinery_gradcheck_ops`,
+  `test_getitem_backward_machinery`,
+  `test_gather_rows_backward_machinery`
+- Full suite: **289/289 PASS** (Day 30's 275 + Day 31's 14;
+  every `tests/test_*.py` run individually, no failures —
+  re-run after slice 6 as well)
+- `python3 examples/train_mlp.py` — **loss 0.3624 -> 0.0000**
+  (unchanged)
+- `python3 examples/tiny_gpt.py` — **loss 11.2851 -> 0.0001**
+  (unchanged)
+- `python3 examples/generate_text.py` — **greedy reproduces the
+  sentence** (unchanged)
+- `python3 examples/train_tiny_lm.py` — **train 10.1170 ->
+  0.4000 in 12 epochs (best=0.0003), val perplexity 1.00,
+  checkpoint extra val_perplexity 1.000250047857813** — the
+  trajectory is bit-identical to Days 25–30 (the Day 25
+  standard), checked twice (after slice 5 and slice 6)
+- `python3 examples/profile_forward.py` — **epoch 0.83s,
+  forward 66.7%, backward 30.2%** (pre-change today: 0.85s)
+- `python3 examples/profile_backward.py` — **epoch 0.85s,
+  backward 33.3%**
+- `python3 examples/audit_tensor_churn.py` — **204
+  constructions** (unchanged)
+- `python3 examples/bench_tape_transformer.py` — **tape
+  2.24x, gap 0.0000**; `bench_tape_vs_tensor.py` — **deep
+  1.28x, gap 0.0000**
+
+### Honest notes
+- **Correction: Day 30's "`narrow._bw2`: 0.077s own over 804
+  calls" was misattributed.** The 804-call `_bw2` is
+  `__getitem__`'s row backward (CrossEntropyLoss gathers one
+  row per position: 51 batches x 8 rows x 2 blocks); narrow's
+  own `_bw2` runs 6,432 calls/epoch. Both got the same
+  machinery treatment today (slices 3 and 6), and the comment
+  in `narrow` now records the correction. The remaining
+  getitem `_bw2` cost (0.056s own / 804) is its Python scatter
+  loop over 384-wide rows — a C scatter (the narrow kernel
+  already exists: `narrow_scatter_into` with rows=8, cols=384,
+  dim=0, start=r, length=1 is exactly a row scatter) is the
+  obvious Day 32 slice, not more machinery.
+- **The epoch did not measurably move, and that is the honest
+  result.** Same-morning A/B: 0.85s before, 0.83–0.85s after.
+  The per-call wins are real (~200 ns x 39,447 `_new_raw`
+  calls ≈ 8 ms, plus the requires check on the `_new` list
+  path), but ~10 ms on a ~0.85s epoch is inside this VM's
+  run-to-run variation. Quoting the 2.7x requires-check or
+  1.65x `_new_raw` ratios as an epoch speedup would be the
+  Day 13/21 mistake again.
+- `__slots__` for Tensor was probed and not taken: construction
+  287 -> 270 ns in isolation (~6%), against breaking arbitrary
+  attribute assignment on Tensor instances — not worth it for
+  the remaining machinery cost. Recorded so it is not
+  re-probed blindly.
+- **Push notes:** all 8 pushes approved and landed first try
+  today (no service-restart interruptions, unlike Days
+  6/12/14/15/16/18/21/22/23/29/30). Head before Day 31:
+  `6ec65044` (Day 30), verified against the sync record.
+
+### Bugs fixed during Day 31
+1. Test bug (caught before push): gradcheck lambdas returned
+   non-scalar Tensors — `gradcheck` needs a scalar; fixed to
+   `(t.narrow(...) * 2).sum()` forms.
+2. Comment correction (slice 6): the `_bw2` attribution above;
+   the slice-3 commit message repeats Day 30's wording, this
+   entry and the code comment carry the correction.
+
+### Day 32 — next tasks (Month 6 — optimise, profile-guided)
+1. `__getitem__` row backward via the existing C scatter
+   (`narrow_scatter_into`, dim=0 length=1) instead of the
+   Python loop — 0.056s own over 804 calls is now backward's
+   biggest per-call closure; Python loop stays the fallback.
+2. `backward()` walk itself: 0.127s own per epoch — profile
+   what the topo walk + dispatch spends it on (list append/pop
+   are 0.020s/0.015s); measure before changing anything.
+3. `_reduce_grad`: 0.015s own over 26,028 calls — check the
+   same-shape fast path for removable attribute work.
+4. Re-check tape ratios; no tape speed work unless a use case
+   needs it (Day 29 decision stands).
+5. Write Day 32 entry in this file. Keep each slice to its own
+   small commit.
