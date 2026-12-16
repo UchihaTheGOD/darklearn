@@ -1793,58 +1793,67 @@ class Tensor:
         columns. Gradient scatters back into the parent (zeros
         outside the block) — what splits a Q/K/V projection into
         attention heads, and a weight matrix into per-head blocks.
+
+        Day 31: the backward closure is defined before ``out``
+        exists (it reads ``out`` at backward time) and passed
+        straight to ``_new``/``_new_raw`` — no placeholder
+        ``lambda: None`` built and then overwritten — and
+        shape/numel are captured locals instead of ``self.shape``
+        / the ``self.numel`` property (a ``_numel`` loop) on every
+        backward call. ``narrow._bw2`` was backward's biggest
+        per-call closure on Day 30 (0.077s own over 804 calls);
+        most of that is the zeroed grad array + C scatter, which
+        stay — this only removes the machinery around them. The
+        zeroed array is ``array("f", [0.0]) * numel``: measured
+        354 vs 427 ns at numel=128 and 377 vs 467 ns at 256
+        against ``array("f", bytes(4 * numel))`` (slower at 64,
+        which is not an epoch shape).
         """
         if len(self.shape) == 1:
             if dim != 0:
                 raise ValueError(f"narrow dim {dim} out of range for 1-d")
-            n = self.shape[0]
+            shape = self.shape
+            n = shape[0]
             if not 0 <= start and start + length <= n and length >= 0:
                 raise IndexError(f"narrow(0, {start}, {length}) out of "
                                  f"range for length {n}")
+
+            def _bw1():
+                if out.grad is not None and self.requires_grad:
+                    g_arr = array("f", [0.0]) * n
+                    if _C_AVAILABLE:
+                        # Day 28: the scatter writes into the
+                        # caller's zeroed array in place — no
+                        # bytes object, no frombytes copy. The
+                        # array is fresh, so _accum may take
+                        # ownership of it (Day 14 rule).
+                        _narrow_scatter_into_c(
+                            g_arr, out.grad._data, 1, n, 1,
+                            start, length)
+                    else:
+                        # Day 22: grad array built directly +
+                        # _from_raw (no Tensor.__init__).
+                        for i in range(length):
+                            g_arr[start + i] = float(
+                                out.grad._data[i])
+                    self._accum(Tensor._from_raw(g_arr, shape))
+
             if _C_AVAILABLE:
                 # Day 27: C slice + _new_raw (no list comp, no
                 # __init__ copy) — narrow was forward's top sink.
                 out = self._new_raw(
                     _narrow_fwd_c(self._data, 1, n, 1, start, length),
-                    (length,), (self,), "narrow", lambda: None)
+                    (length,), (self,), "narrow", _bw1)
             else:
                 out_flat = [float(x) for x in
                             self._data[start:start + length]]
                 out = self._new(out_flat, (length,), (self,), "narrow",
-                                lambda: None)
-
-            def _bw1():
-                if out.grad is not None and self.requires_grad:
-                    if _C_AVAILABLE:
-                        # Day 28: the scatter writes into the
-                        # caller's zeroed array in place — no bytes
-                        # object allocated, no frombytes copy (the
-                        # wrapper's 0.4–1.1 us/call of own time,
-                        # Day 28 probe). The Day 25 kernel's loops
-                        # are unchanged, so the array is bit-
-                        # identical to the old path; it is fresh,
-                        # so _accum may take ownership of it
-                        # (Day 14 rule).
-                        g_arr = array("f", bytes(4 * self.numel))
-                        _narrow_scatter_into_c(
-                            g_arr, out.grad._data, 1, self.numel, 1,
-                            start, length)
-                        self._accum(Tensor._from_raw(g_arr, self.shape))
-                        return
-                    # Day 22: the grad array is built directly and
-                    # wrapped with _from_raw — the scatter list comp
-                    # stays, but the Tensor.__init__ call goes (this
-                    # was 6,432 constructions/epoch, 9.3% of the
-                    # backward total). The array is fresh, so _accum
-                    # may take ownership of it (Day 14 rule).
-                    g = array("f", bytes(4 * self.numel))
-                    for i in range(length):
-                        g[start + i] = float(out.grad._data[i])
-                    self._accum(Tensor._from_raw(g, self.shape))
-            out._backward = _bw1
+                                _bw1)
             return out
         if len(self.shape) == 2:
-            rows, cols = self.shape
+            shape = self.shape
+            rows, cols = shape
+            numel = rows * cols
             n = rows if dim == 0 else cols if dim == 1 else -1
             if n < 0:
                 raise ValueError(f"narrow dim {dim} out of range for 2-d")
@@ -1852,12 +1861,35 @@ class Tensor:
                 raise IndexError(f"narrow({dim}, {start}, {length}) out "
                                  f"of range for size {n}")
             out_shape = (length, cols) if dim == 0 else (rows, length)
+
+            def _bw2():
+                if out.grad is not None and self.requires_grad:
+                    g_arr = array("f", [0.0]) * numel
+                    if _C_AVAILABLE:
+                        # Day 28: same in-place scatter as _bw1.
+                        _narrow_scatter_into_c(
+                            g_arr, out.grad._data, rows, cols, dim,
+                            start, length)
+                    elif dim == 0:
+                        # Day 22: same _from_raw treatment as
+                        # _bw1 (index loops stay, __init__ goes).
+                        for r in range(length):
+                            for c in range(cols):
+                                g_arr[(start + r) * cols + c] = float(
+                                    out.grad._data[r * cols + c])
+                    else:
+                        for r in range(rows):
+                            for c in range(length):
+                                g_arr[r * cols + start + c] = float(
+                                    out.grad._data[r * length + c])
+                    self._accum(Tensor._from_raw(g_arr, shape))
+
             if _C_AVAILABLE:
                 # Day 27: same C slice as the 1-d case.
                 out = self._new_raw(
                     _narrow_fwd_c(self._data, rows, cols, dim,
                                   start, length),
-                    out_shape, (self,), "narrow", lambda: None)
+                    out_shape, (self,), "narrow", _bw2)
             else:
                 if dim == 0:
                     out_flat = []
@@ -1872,36 +1904,7 @@ class Tensor:
                             float(self._data[base + c])
                             for c in range(start, start + length))
                 out = self._new(out_flat, out_shape, (self,), "narrow",
-                                lambda: None)
-
-            def _bw2():
-                if out.grad is not None and self.requires_grad:
-                    if _C_AVAILABLE:
-                        # Day 28: same in-place scatter as _bw1
-                        # (see above) — one call for the row or
-                        # column block, no bytes + frombytes.
-                        g_arr = array("f", bytes(4 * self.numel))
-                        _narrow_scatter_into_c(
-                            g_arr, out.grad._data, rows, cols, dim,
-                            start, length)
-                        self._accum(Tensor._from_raw(g_arr, self.shape))
-                        return
-                    # Day 22: same _from_raw treatment as _bw1 (the
-                    # 2-d scatter keeps its list-free index loops;
-                    # only the Tensor.__init__ call is removed).
-                    g = array("f", bytes(4 * self.numel))
-                    if dim == 0:
-                        for r in range(length):
-                            for c in range(cols):
-                                g[(start + r) * cols + c] = float(
-                                    out.grad._data[r * cols + c])
-                    else:
-                        for r in range(rows):
-                            for c in range(length):
-                                g[r * cols + start + c] = float(
-                                    out.grad._data[r * length + c])
-                    self._accum(Tensor._from_raw(g, self.shape))
-            out._backward = _bw2
+                                _bw2)
             return out
         raise ValueError("narrow only supports 1-d / 2-d tensors")
 
