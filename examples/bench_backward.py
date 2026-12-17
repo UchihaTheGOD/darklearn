@@ -588,6 +588,104 @@ def _time_machinery(reps):
     return out
 
 
+def _time_getitem(m, n, reps):
+    """Forward + backward of ``a[3].sum()``, ms per call (Day 32).
+
+    The row backward is the existing C narrow scatter
+    (dim=0, length=1) vs the Python loop over cols — the
+    CrossEntropyLoss row gather, 804 calls/epoch at (8, 384).
+    The caller toggles ``tensor._C_AVAILABLE``.
+    """
+    a = Tensor.randn((m, n), seed=0, requires_grad=True)
+    t0 = time.perf_counter()
+    for _ in range(reps):
+        a.zero_grad()
+        a[3].sum().backward()
+    return (time.perf_counter() - t0) / reps * 1000.0
+
+
+def _time_walk(reps):
+    """Backward topo walk, us/call, Day 32 old vs new (243 nodes).
+
+    Old: (node, done) marker tuples + id() visited set +
+    reversed() parent iterator, reproduced inline. New: bare-node
+    stack with an expanded set, Tensor-identity sets, arity-direct
+    parent pushes — the algorithm now in Tensor.backward,
+    reproduced here so both sides run in one process. The topo
+    orders are asserted identical before timing.
+    """
+    x = Tensor.randn((8, 16), seed=1, requires_grad=True)
+    w = Tensor.randn((16, 16), seed=2, requires_grad=True)
+    y = x
+    for _ in range(60):
+        y = (y.matmul_t(w)).relu() + y * 0.1
+    root = y.sum()
+
+    def walk_old():
+        topo = []
+        visited = set()
+        stack = [(root, False)]
+        while stack:
+            node, done = stack.pop()
+            if done:
+                topo.append(node)
+                continue
+            if id(node) in visited:
+                continue
+            visited.add(id(node))
+            if not node.requires_grad:
+                continue
+            stack.append((node, True))
+            for p in reversed(node._prev):
+                stack.append((p, False))
+        return topo
+
+    def walk_new():
+        topo = []
+        visited = set()
+        expanded = set()
+        stack = [root]
+        push = stack.append
+        pop = stack.pop
+        topo_append = topo.append
+        while stack:
+            node = pop()
+            if node in expanded:
+                expanded.discard(node)
+                topo_append(node)
+                continue
+            if node in visited:
+                continue
+            visited.add(node)
+            if not node.requires_grad:
+                continue
+            expanded.add(node)
+            push(node)
+            prev = node._prev
+            if len(prev) == 1:
+                push(prev[0])
+            elif len(prev) == 2:
+                push(prev[1])
+                push(prev[0])
+            elif prev:
+                for p in reversed(prev):
+                    push(p)
+        return topo
+
+    assert [id(n) for n in walk_old()] == [id(n) for n in walk_new()]
+    out = []
+    for fn in (walk_old, walk_new):
+        best = None
+        for _ in range(5):
+            t0 = time.perf_counter()
+            for _ in range(reps):
+                fn()
+            dt = (time.perf_counter() - t0) / reps * 1e6
+            best = dt if best is None else min(best, dt)
+        out.append(best)
+    return len(walk_new()), out[0], out[1]
+
+
 def main():
     print("tape backward ((a*b + c).relu() @ W).sum():")
     print(f"  {'shape':>18} {'ms/step':>9} {'vs baseline':>12}")
@@ -1014,6 +1112,29 @@ def main():
         else:
             print(f"  {name:>34} {ns_old:>9.0f} {ns_new:>9.0f} "
                   f"{ns_old / ns_new:>7.2f}x")
+    print("\ngetitem row forward+backward a[3].sum() "
+          "(ms/call, C scatter vs Python loop):")
+    print(f"  {'shape':>18} {'C':>9} {'Python':>9} {'speedup':>8}")
+    for (m, n), reps in [((8, 16), 2000), ((8, 64), 2000),
+                         ((8, 384), 1000)]:
+        if not dc.C_AVAILABLE:
+            print("  C core not built — Python numbers only")
+            ms_py = _time_getitem(m, n, reps)
+            print(f"  ({m},{n}): {ms_py:>9.3f} (Python only)")
+            continue
+        ms_c = _time_getitem(m, n, reps)
+        tensor_mod._C_AVAILABLE = False
+        try:
+            ms_py = _time_getitem(m, n, reps)
+        finally:
+            tensor_mod._C_AVAILABLE = True
+        print(f"  ({m},{n}): {ms_c:>9.3f} {ms_py:>9.3f} "
+              f"{ms_py / ms_c:>7.2f}x")
+    nodes, us_old, us_new = _time_walk(3000)
+    print(f"\nbackward topo walk ({nodes} nodes, us/call, "
+          f"Day 32 old vs new):")
+    print(f"  old {us_old:.1f}  new {us_new:.1f}  "
+          f"{us_old / us_new:.2f}x")
     print("OK — backward benchmark complete.")
 
 
