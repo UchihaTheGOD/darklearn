@@ -554,10 +554,22 @@ class Tensor:
             if out.grad is None:
                 return
             g = out.grad
+            # Day 32: inline _reduce_grad's same-shape identity —
+            # 18,792 of its 26,028 calls/epoch are that case
+            # (profile_reduce_grad.py), each paying a method call
+            # to return g itself. The broadcast cases still go
+            # through _reduce_grad; _shared=True either way (g is
+            # out.grad, and a reduced grad is fresh but marking it
+            # shared only costs a copy-on-write copy later, as
+            # before — values are unchanged).
             if self.requires_grad:
-                self._accum(self._reduce_grad(g, self.shape), _shared=True)
+                self._accum(g if self.shape == shape else
+                            self._reduce_grad(g, self.shape),
+                            _shared=True)
             if other.requires_grad:
-                other._accum(self._reduce_grad(g, other.shape), _shared=True)
+                other._accum(g if other.shape == shape else
+                             self._reduce_grad(g, other.shape),
+                             _shared=True)
         out._backward = _bw
         return out
 
@@ -618,13 +630,17 @@ class Tensor:
             if out.grad is None:
                 return
             g = out.grad
+            # Day 32: same inlined same-shape identity as __add__.
             if self.requires_grad:
-                self._accum(self._reduce_grad(g, self.shape), _shared=True)
+                self._accum(g if self.shape == shape else
+                            self._reduce_grad(g, self.shape),
+                            _shared=True)
             if other.requires_grad:
                 # grad of -b
+                reduced = g if other.shape == shape else \
+                    self._reduce_grad(g, other.shape)
                 neg = Tensor._from_raw(
-                    array("f", [-float(x) for x in
-                                self._reduce_grad(g, other.shape)._data]),
+                    array("f", [-float(x) for x in reduced._data]),
                     other.shape)
                 other._accum(neg)
         out._backward = _bw
@@ -742,13 +758,13 @@ class Tensor:
                 if self.requires_grad:
                     # Day 21: the C arrays are fresh — _from_raw
                     # takes ownership, no copy, no __init__ overhead.
-                    ga = Tensor._from_raw(ga_raw, self.shape)
-                    self._accum(self._reduce_grad(ga, self.shape),
-                                _shared=True)
+                    # Day 32: ga/gb are fresh and already in
+                    # target shape, so _reduce_grad was an identity
+                    # call and _shared=True only forced a
+                    # copy-on-write copy on the next accumulation.
+                    self._accum(Tensor._from_raw(ga_raw, self.shape))
                 if other.requires_grad:
-                    gb = Tensor._from_raw(gb_raw, other.shape)
-                    other._accum(self._reduce_grad(gb, other.shape),
-                                 _shared=True)
+                    other._accum(Tensor._from_raw(gb_raw, other.shape))
                 return
             if (_C_AVAILABLE and len(self.shape) == 2
                     and len(other.shape) == 1
@@ -762,21 +778,18 @@ class Tensor:
                 # comps over expanded lists plus a row reduction.
                 # grad_a is (m, n), grad_b is the (n,) column sums.
                 # The C arrays are fresh — _from_raw takes
-                # ownership, no copy, no __init__ overhead — and
-                # _reduce_grad is the free same-shape pass-through
-                # on both sides. The reversed (n,) * (m, n) case
-                # keeps the Python path below.
+                # ownership, no copy, no __init__ overhead. The
+                # reversed (n,) * (m, n) case keeps the Python
+                # path below.
                 rows, cols = self.shape
                 ga_raw, gb_raw = _mul_grads_broadcast_c(
                     g._data, self._data, other._data, rows, cols)
                 if self.requires_grad:
-                    ga = Tensor._from_raw(ga_raw, self.shape)
-                    self._accum(self._reduce_grad(ga, self.shape),
-                                _shared=True)
+                    # Day 32: fresh, already target-shape (see the
+                    # same-shape mul branch above).
+                    self._accum(Tensor._from_raw(ga_raw, self.shape))
                 if other.requires_grad:
-                    gb = Tensor._from_raw(gb_raw, other.shape)
-                    other._accum(self._reduce_grad(gb, other.shape),
-                                 _shared=True)
+                    other._accum(Tensor._from_raw(gb_raw, other.shape))
                 return
             # Day 28: the expansion lists are built here, lazily —
             # the forward no longer builds them on the C paths, and
