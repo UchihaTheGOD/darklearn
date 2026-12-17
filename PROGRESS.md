@@ -4895,3 +4895,160 @@ C GELU grads, forward profile)
    needs it (Day 29 decision stands).
 5. Write Day 32 entry in this file. Keep each slice to its own
    small commit.
+
+## Day 32 — 2026-12-17 — v0.1.0-day32 (Month 6 — backward loops)
+
+### Built
+- `__getitem__` row backward via the existing C scatter
+  (`darklearn/tensor.py`): a row scatter is exactly
+  `narrow(dim=0, start=r, length=1)`'s backward, so `_bw2`
+  reuses `narrow_scatter_into_c` instead of the Python loop
+  over cols (384 wide at the CrossEntropy site: 0.058s own
+  over 804 calls/epoch this morning, backward's biggest
+  per-call closure). Bit-identical float32 copies; Python
+  loop stays the fallback; the 1-d element backward keeps
+  its single Python assignment.
+- `Tensor.backward` topo walk without marker tuples: the
+  stack holds bare nodes, a node is pushed a second time as
+  its own post-order marker and `expanded`-set membership
+  tells the marker pop from a first pop (unambiguous — a
+  duplicate popped before its marker would need a cycle;
+  the marker pop discards from `expanded` so later
+  duplicates fall through to `visited`). Sets hold Tensors
+  (identity hash, no `id()` calls), 1–2 parents push
+  directly (no `reversed()` iterator), locals bound for
+  append/pop. Dispatch skips the shared `_noop_backward`
+  by identity — a replaced `_backward` still runs (the
+  Day 28 topo probe caught a `_prev`-based skip during
+  development; identity is the correct check).
+- `_reduce_grad` same-shape identity inlined/dropped:
+  add/sub inline the shape check (broadcast cases still
+  call `_reduce_grad`, `_shared=True` unchanged); mul's C
+  grads are fresh and already target-shape, so the identity
+  call and the `_shared=True` marking both go — a second
+  accumulation no longer pays a copy-on-write copy for a
+  grad nobody else references.
+- `examples/bench_backward.py`: getitem row section
+  (C scatter vs Python loop, same toggle) + backward walk
+  section (old tuple walk vs new, topo asserted identical
+  before timing).
+- `tests/test_day32.py`: 16 new tests. `__version__` bumped
+  to `0.1.0-day32`. README Performance: Day 32 entry.
+
+### Measured results (2026-12-17, Python 3.12.3, gcc 13.3, local VM)
+- **getitem row fwd+bw** (`bench_backward.py`, same-process
+  A/B): (8,16) 0.015 vs 0.016 ms (**1.09x**), (8,64)
+  0.019 vs 0.025 (**1.33x**), (8,384) 0.044 vs 0.090
+  (**2.04x**). In the backward profile the 804-call
+  getitem `_bw2` is gone from the top list (was 0.058s own
+  this morning).
+- **Backward walk**: 118.1 -> **91.4 us** on a 243-node
+  graph in-bench (**1.29x**; prototype 124 -> 96 us).
+  `backward()` own time in cProfile 0.165s -> 0.126s
+  (profile-inflated absolutes, same script both times).
+  Topo order identical to the recursive build on 60 random
+  DAGs (tests) and 200 in the prototype.
+- **`_reduce_grad` calls/epoch**: **26,028 -> 7,236**,
+  same-shape 18,792 -> **0** (`profile_reduce_grad.py`);
+  every remaining call is a real row-reduce (6,834) or
+  scalar-sum (402).
+- **Epoch, tiny-LM**: baseline this morning 0.85s
+  (`profile_backward.py`: forward 63.7%, backward 33.3%);
+  after: 0.99s / 0.90s (audit, counters on) / **0.79s**
+  (`profile_forward.py`: forward 63.9%, backward 32.8%).
+  The VM moved more than the changes did — no epoch
+  speedup claimed, wins quoted per call (same honesty rule
+  as Days 30/31).
+- **Audit**: **204** constructions/epoch (unchanged),
+  detach 51, `_flatten` 504, graph nodes 33,066.
+- **Tape** (Day 32 task 4): transformer **2.24x**, deep
+  MLP **1.23x**, final-loss gaps **0.0000** both. Day 29
+  decision stands.
+
+### Test results (2026-12-17, Python 3.12.3, local VM)
+- `python3 tests/test_day32.py` — **16/16 PASS**:
+  `test_getitem_row_grad_exact`,
+  `test_getitem_row_c_python_bit_identical`,
+  `test_getitem_row_negative_and_accumulation`,
+  `test_getitem_row_backward_uses_c_scatter`,
+  `test_getitem_row_gradcheck`,
+  `test_getitem_element_1d_unchanged`,
+  `test_walk_topo_matches_recursive_random_dags`,
+  `test_walk_diamond_grads`,
+  `test_walk_deep_chain_no_recursion`,
+  `test_walk_cat_many_parents`,
+  `test_walk_non_requiring_subtree_skipped`,
+  `test_add_same_shape_aliasing_copy_on_write`,
+  `test_broadcast_add_sub_reduce_still_works`,
+  `test_sub_same_shape_grads`,
+  `test_mul_c_grad_not_marked_shared`,
+  `test_mul_broadcast_grads_unchanged`
+- Full suite: **305/305 PASS** (Day 31's 289 + Day 32's 16;
+  every `tests/test_*.py` run individually, all rc=0)
+- `python3 examples/train_mlp.py` — **loss 0.3624 -> 0.0000**
+  (unchanged)
+- `python3 examples/tiny_gpt.py` — **loss 11.2851 -> 0.0001**
+  (unchanged)
+- `python3 examples/generate_text.py` — **greedy reproduces
+  the sentence** (unchanged)
+- `python3 examples/train_tiny_lm.py` — **train 10.1170 ->
+  0.4000 in 12 epochs (best=0.0003), val perplexity 1.00,
+  checkpoint extra val_perplexity 1.000250047857813** —
+  bit-identical to Days 25–31
+- `python3 examples/bench_backward.py` — **getitem
+  1.09–2.04x; walk 118.1 -> 91.4 us (1.29x)**
+- `python3 examples/profile_reduce_grad.py` — **7,236
+  calls, same-shape 0** (was 26,028 / 18,792)
+- `python3 examples/profile_forward.py` — **epoch 0.79s,
+  forward 63.9%, backward 32.8%**; forward own-time top:
+  `_new_raw` 0.088s/39,447, `narrow` 0.060s/6,432,
+  `matmul_t` 0.057s/6,030, `__add__` 0.039s/11,607,
+  `_new` 0.028s/33,015
+
+### Honest notes
+- **The epoch number cannot be quoted today.** Same script,
+  same day: 0.85s before, 0.79–0.99s after depending on
+  the run. The per-call wins are measured in-process
+  (getitem 2.04x at the epoch shape, walk 1.29x,
+  18,792 fewer `_reduce_grad` calls) and are worth roughly
+  15–25 ms/epoch together — inside this VM's variation.
+- **Leaf-skip by `_prev` was wrong, identity is right.**
+  The first dispatch skip (`if node._prev`) broke Day 28's
+  topo-order test, whose probe replaces leaf `_backward`s
+  and expects them to run. Skipping only the shared
+  `_noop_backward` by identity keeps that contract; leaves
+  built by `__init__` (fresh lambda each) still pay the
+  call — there are few of them in the epoch graph.
+- **Push notes:** push (1/7) was interrupted by a service
+  restart mid-call; head was still Day 31's `b47ecc8e`
+  (verified via list_commits), so nothing had landed and
+  the retry succeeded as `3cfe514d`. Same pattern as
+  Days 6/12/14/15/16/18/21/22/23/29/30. No duplicates.
+
+### Bugs fixed during Day 32
+1. Test-caught (before push): dispatch leaf-skip by
+   `_prev` broke `test_build_order_matches_recursive`
+   (Day 28) — replaced with the `_noop_backward` identity
+   check (see Honest notes).
+2. Prototype bug (before code): the first tuple-free walk
+   appended expanded nodes twice (duplicate pops also hit
+   the `expanded` branch) — fixed by discarding from
+   `expanded` on the marker pop; pinned by the random-DAG
+   topo test.
+
+### Day 33 — next tasks (Month 6 — optimise, profile-guided)
+1. `_new` dispatch: 0.028s own over 33,015 calls — callers
+   already holding a fresh array could call `_new_raw`
+   directly and skip the isinstance branch; count which
+   call sites those are before changing anything.
+2. `narrow` forward machinery: 0.060s own over 6,432
+   calls — the C slice is ~3 us of the ~9 us/call; profile
+   the Python around it (validation, closure creation).
+3. `gather_rows` backward scatter-add (402 calls/epoch,
+   Python double loop; narrow's scatter overwrites, so
+   this needs its own C kernel or a proof it is not worth
+   one) + `cat` backward (51 calls, 0.021s own).
+4. Re-check tape ratios; no tape speed work unless a use
+   case needs it (Day 29 decision stands).
+5. Write Day 33 entry in this file. Keep each slice to its
+   own small commit.
