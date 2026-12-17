@@ -346,6 +346,28 @@ controlled ones.
   transformer 2.24x, deep MLP 1.28x, gaps 0.0000 — the
   Day 29 decision (tape = correctness/reference engine)
   stands.
+  **Day 32:** backward's remaining Python loops. The
+  `__getitem__` row backward (804 calls/epoch at (8, 384),
+  0.058s own — backward's biggest per-call closure) is a
+  row scatter, so it now reuses narrow's in-place C scatter
+  (dim=0, length=1): `a[3].sum()` forward+backward
+  **1.09x / 1.33x / 2.04x** at (8,16) / (8,64) / (8,384),
+  bit-identical grads, Python loop kept as fallback. The
+  topo walk drops its (node, done) marker tuples — bare-node
+  stack, `expanded` set as the marker, Tensor-identity sets
+  instead of `id()` calls, arity-direct parent pushes:
+  **118 -> 91 us** on a 243-node graph (1.29x), topo order
+  identical to the recursive build on 60 random DAGs in the
+  tests. `_reduce_grad`'s same-shape identity is inlined in
+  add/sub and dropped entirely for mul's fresh C grads
+  (which also stops marking them shared, so no copy-on-write
+  copy on the next accumulation): calls/epoch
+  **26,028 -> 7,236**, same-shape now 0 — every remaining
+  call is a real reduction. Epoch wall time moved with the
+  VM today (0.85s baseline this morning, 0.90–0.99s after),
+  so no epoch speedup is claimed; audit still **204**,
+  `train_tiny_lm` trajectory bit-identical. Tape ratios
+  transformer 2.24x, deep MLP 1.23x, gaps 0.0000.
 - **C unary exp/log/neg/tanh** (Day 30): one C call per
   op forward (`unary_fwd`: exp / log / neg / tanh) and one
   per grad (`unary_grads`), computed in double, stored
