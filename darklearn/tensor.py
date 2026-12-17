@@ -1737,8 +1737,26 @@ class Tensor:
             def _bw2():
                 if out.grad is not None and self.requires_grad:
                     g = array("f", [0.0]) * numel
-                    for c in range(cols):
-                        g[start + c] = float(out.grad._data[c])
+                    if _C_AVAILABLE:
+                        # Day 32: a row scatter is exactly
+                        # narrow(dim=0, start=r, length=1)'s
+                        # backward, so reuse its in-place C
+                        # scatter instead of the Python loop over
+                        # cols (384 wide at the CrossEntropy site:
+                        # 0.058s own over 804 calls/epoch, backward's
+                        # biggest per-call closure on Day 31). The
+                        # array is fresh, so _accum may take
+                        # ownership of it (Day 14 rule). Values are
+                        # copied float32 -> float32, bit-identical
+                        # to the loop below, which stays the
+                        # fallback. The 1-d _bw1 keeps its single
+                        # Python assignment — one element does not
+                        # pay for a C call.
+                        _narrow_scatter_into_c(
+                            g, out.grad._data, rows, cols, 0, r, 1)
+                    else:
+                        for c in range(cols):
+                            g[start + c] = float(out.grad._data[c])
                     self._accum(Tensor._from_raw(g, shape))
 
             # Day 29: the row slice is already a fresh array('f')
