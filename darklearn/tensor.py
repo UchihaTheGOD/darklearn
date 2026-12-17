@@ -1643,28 +1643,50 @@ class Tensor:
             self._grad_shared = False  # the root grad is a fresh copy
         # topological order (post-order DFS)
         topo: list[Tensor] = []
-        visited: set[int] = set()
+        visited: set[Tensor] = set()
+        expanded: set[Tensor] = set()
 
         # Day 28: iterative post-order DFS — the recursive build was
         # backward's top sink (0.073s own / 0.103s cumulative over
         # 63,516 calls per tiny-LM epoch, ~1.15 us/call of
-        # function-call overhead per node). The (node, done) marker
-        # stack visits parents in the same order as the recursion
-        # (parents pushed reversed, so they pop in order), so the
-        # topo order — and therefore the grad-accumulation order —
-        # is identical to the recursive version (pinned by the
-        # deep-chain test and by train_tiny_lm's bit-identical
-        # trajectory). A side benefit: no recursion limit on deep
-        # graphs (a 2,000-node chain used to RecursionError).
-        stack: list[tuple[Tensor, bool]] = [(self, False)]
+        # function-call overhead per node). Parents are pushed
+        # reversed, so they pop in order and the topo order — and
+        # therefore the grad-accumulation order — is identical to
+        # the recursive version (pinned by the deep-chain test and
+        # by train_tiny_lm's bit-identical trajectory). A side
+        # benefit: no recursion limit on deep graphs (a 2,000-node
+        # chain used to RecursionError).
+        #
+        # Day 32: the (node, done) marker tuples are gone. The
+        # stack holds bare nodes; a node is pushed a second time
+        # as its own post-order marker, and membership in
+        # ``expanded`` tells the marker pop from a first pop.
+        # That is unambiguous: a duplicate push of an expanded
+        # node could only be popped before its marker if the
+        # pushing node were both a descendant of it (popped inside
+        # its subtree) and its child — a cycle, which the graph
+        # cannot contain. The marker pop discards the node from
+        # ``expanded``, so a later duplicate pop falls through to
+        # the ``visited`` check. Sets hold the Tensors themselves
+        # (Tensor defines no __eq__/__hash__, so hashing is by
+        # identity — the same key id() gave, without the call).
+        # 1–2 parents (every op except cat) are pushed directly
+        # instead of building a reversed() iterator. Measured on
+        # a 243-node graph: walk 124 -> 96 us, topo order
+        # identical (also on 200 random DAGs in the Day 32 tests).
+        stack: list[Tensor] = [self]
+        push = stack.append
+        pop = stack.pop
+        topo_append = topo.append
         while stack:
-            node, done = stack.pop()
-            if done:
-                topo.append(node)
+            node = pop()
+            if node in expanded:
+                expanded.discard(node)
+                topo_append(node)
                 continue
-            if id(node) in visited:
+            if node in visited:
                 continue
-            visited.add(id(node))
+            visited.add(node)
             if not node.requires_grad:
                 # Day 29: a node that does not require grad has no
                 # ancestor that does — requires_grad propagates
@@ -1683,11 +1705,26 @@ class Tensor:
                 # node cannot hide a requiring ancestor, because
                 # such an ancestor would make the node require grad.
                 continue
-            stack.append((node, True))
-            for p in reversed(node._prev):
-                stack.append((p, False))
+            expanded.add(node)
+            push(node)
+            prev = node._prev
+            if len(prev) == 1:
+                push(prev[0])
+            elif len(prev) == 2:
+                push(prev[1])
+                push(prev[0])
+            elif prev:
+                for p in reversed(prev):
+                    push(p)
         for node in reversed(topo):
-            node._backward()
+            # Day 32: grad leaves built by _from_raw carry the
+            # shared _noop_backward — skip that call instead of
+            # paying for it per leaf. Identity, not _prev: a
+            # replaced _backward (the Day 28 topo-order probe)
+            # must still run.
+            bw = node._backward
+            if bw is not _noop_backward:
+                bw()
 
     # -- dunder helpers ---------------------------------------------------------
     def __repr__(self) -> str:
