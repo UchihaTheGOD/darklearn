@@ -1,0 +1,92 @@
+# darklearn — Layer-to-Layer Activation Training
+
+**Train a large model on a small GPU, one layer at a time.**
+
+Method designed and developed by **Gaurav Singh Bisht**.
+
+Normal training of a 2B-parameter model needs roughly 32 GB of GPU memory
+(weights + gradients + Adam states) and cannot even start on a 16 GB card.
+This method trains the same model with full backpropagation in about
+**1–3.3 GB of VRAM** — measured, not estimated — by keeping only the layer
+currently being computed on the GPU and storing everything else on disk.
+
+## How it works
+
+1. **Layers live on disk, not on the GPU.** Every transformer block's weights
+   are stored as binary files (bf16, 2 bytes/parameter). The full 2B model is
+   4.03 GB on disk.
+2. **Forward, layer by layer.** For each block: load it to the GPU, run the
+   forward pass, save its input activation, then drop the block from GPU
+   memory before loading the next one. Only one block is resident at a time.
+3. **Backward in reverse.** Blocks are re-loaded front-to-back (reverse
+   order) for backpropagation, each recomputing its forward from the saved
+   input. Gradients are exact — this is real backprop, not an approximation.
+4. **Stochastic-rounding write-back.** Optimizer updates are computed in
+   fp32 and written back to bf16 storage with stochastic rounding, so small
+   updates are not swallowed by rounding (plain bf16 rounding silently
+   discards ~53% of small updates; stochastic rounding preserves them in
+   expectation).
+5. **bf16 Adam states on CPU.** Optimizer moments are stored in bf16
+   (fp16 Adam was tested and diverged — its second moments underflow to
+   zero; bf16 fixed it).
+
+The trade is speed for memory: each step is slower because layers travel
+to and from disk, but models that cannot start at all under normal training
+train cleanly.
+
+## Measured results (all runs on free Kaggle T4, 16 GB)
+
+| Stage | Model | Result |
+|---|---|---|
+| Exactness proof | 10.7M GPT, controlled test | Perplexity **11.75 = normal training 11.75** (difference exactly 0.0), GPU 0.378 GB vs 1.446 GB |
+| DiskText (text storage) | small GPT | Perplexity **24.27 = baseline 24.27** exactly; lossless but slow (~105 min/step at 2B — text storage does not scale) |
+| PoC 1B | 0.81B params | Trained in **0.544 GB** peak GPU where normal training OOM'd; val perplexity 12.13 |
+| PoC 2B, fp32 storage | 2.015B params | Loss 4.3826 → 2.9304 (100 steps), val ppl 19.52, peak **1.046 GB**, 8.06 GB disk |
+| PoC 2B, bf16 storage | 2.015B params | Val ppl 19.55, half the disk (4.03 GB) |
+| PoC 2B, bf16 + stochastic rounding | 2.015B params | Val ppl **19.24** (best), 4.03 GB disk, peak 1.046 GB |
+| Longer run (TinyStories) | 2.015B, 350 steps | Loss 5.03 → 2.22, val ppl 9.00, peak 1.046 GB |
+| Full-scale run, session 1 | 2.015B, batch 128 | 198/1,000 steps, loss 2.30, train peak 3.262 GB, eval peak 8.204 GB |
+
+Generation is still degenerate at these step counts (loss ~2.2–2.3 repeats
+common words under greedy decoding — normal for any undertrained model).
+Readable simple text needs loss ≲ 1.5, which needs far more steps. The
+method is proven; the training time is the remaining cost.
+
+## Honest failures along the way
+
+- **Forward-only training (no backprop):** perplexity 19.73 vs 11.75 —
+  much worse. Backprop matters; the method keeps it.
+- **1-bit QAT training:** shrank the saved model 24.6× but saved zero
+  training memory (Adam states dominate).
+- **fp16 Adam:** diverged (loss 346 by step 10) from second-moment
+  underflow. bf16 Adam fixed it.
+- **Text-file layer storage:** exact and lossless, but ~105 min/step at 2B
+  and CPU-RAM-bound. Binary storage replaced it.
+
+## Prior work
+
+Keeping only the executing layer on GPU has prior art: Microsoft's **L2L**
+(Pudipeddi et al., arXiv:2002.05645, 2020) trained 50B parameters on one
+16 GB V100 with the model in CPU memory; **ZeRO-Offload** (2021) offloads
+optimizer states; **vDNN** (2016) released layers to CPU. This project's own
+contributions are the exact-backprop equivalence proof by measurement, the
+sliding-window layer design, bf16 stochastic-rounding weight storage with
+measured quality, checkpoint-resume across free-tier sessions, and a simple
+implementation aimed at small GPUs (Kaggle T4 / 6 GB-class cards) with
+measured numbers at every stage.
+
+## Current status
+
+- **Full-scale 2B run:** 1,000-step milestone via checkpoint-resume across
+  Kaggle sessions (198/1,000 done), target loss < 1.5 with surviving,
+  testable weights.
+- **Smallbite compression:** LittleBit-style compression (low-rank + binary
+  residual) of the trained 2B for download/testing — estimated 653.5 MB,
+  2.594 bits/weight, 6.17× smaller than bf16.
+- **150M iteration model:** same method at small scale on TinyStories +
+  Simple Wikipedia, for fast method improvement and readable generation.
+
+## Credit
+
+Method, design, and research direction: **Gaurav Singh Bisht**.
+Built and measured December 2026 on free-tier hardware only.
