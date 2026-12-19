@@ -47,11 +47,26 @@ train cleanly.
 | Longer run (TinyStories) | 2.015B, 350 steps | Loss 5.03 → 2.22, val ppl 9.00, peak 1.046 GB |
 | Full-scale run, session 1 | 2.015B, batch 128 | 198/1,000 steps, loss 2.30, train peak 3.262 GB, eval peak 8.204 GB |
 | Smallbite compression | 2.015B session-1 checkpoint | **653.59 MB, 2.595 bits/weight, 6.17× smaller** than bf16; val ppl 9.44 → 9.55 compressed → **9.26** after scale fine-tune, reloaded artifact verified at 9.26 |
+| 150M iteration model | 170M, TinyStories + Simple Wikipedia, 877 steps | Loss **4.64 → 1.04**, val ppl **3.07**, train peak **2.294 GB**; generation readable (below) |
 
-Generation is still degenerate at these step counts (loss ~2.2–2.3 repeats
-common words under greedy decoding — normal for any undertrained model).
-Readable simple text needs loss ≲ 1.5, which needs far more steps. The
-method is proven; the training time is the remaining cost.
+At 2B step counts so far (loss ~2.2–2.3) generation is still degenerate —
+common words repeat under greedy decoding, normal for any undertrained
+model. The 150M run shows what more steps do with the same method.
+Final generation, verbatim (greedy):
+
+> Once upon a time, there was a little boy named Timmy. Timmy loved to
+> play outside in the park with his friends. One day, Timmy went to the
+> park with his friends. Timmy was so excited to play with his friends.
+> He saw
+
+> The little dog was so happy to have the bird and the bird was so happy
+> to have the bird and the bird was so happy to have the bird.
+
+Knowledge prompts still loop ("The Earth is a state in the state of the
+state...") — stories learned, facts not yet at 877 steps. Step-time
+profile at 150M: 20.5 s/step, backward 57%, forward 27%, optimizer 15%,
+disk I/O 16% (inside those phases). The method is proven; training time
+is the remaining cost.
 
 ## Honest failures along the way
 
@@ -92,10 +107,14 @@ measured numbers at every stage.
   9.26. Generation from these early weights is still degenerate; this
   stage proves the train → compress → reload → generate pipeline and the
   size, not the talking.
-- **150M iteration model:** the current focus. Same layer-to-layer method
-  at 170M scale on TinyStories + Simple Wikipedia, for fast method
-  improvement, readable generation, and a small compressed artifact that
-  is easy to download and test.
+- **150M iteration model:** done. Same layer-to-layer method at 170M
+  scale on TinyStories + Simple Wikipedia: 877 steps, loss 1.04, val
+  ppl 3.07, readable story generation, weights saved as proof. A
+  smallbite-compressed artifact (~56 MB estimated) is being finalized.
+- **Controlled comparison proof:** next. Normal training vs this method
+  head-to-head at ~500M — identical initial weights, data, batch order
+  and step count — to measure learning parity, memory ratio and honest
+  speed cost for publication.
 
 ## Credit
 
