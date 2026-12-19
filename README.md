@@ -46,6 +46,7 @@ train cleanly.
 | PoC 2B, bf16 + stochastic rounding | 2.015B params | Val ppl **19.24** (best), 4.03 GB disk, peak 1.046 GB |
 | Longer run (TinyStories) | 2.015B, 350 steps | Loss 5.03 → 2.22, val ppl 9.00, peak 1.046 GB |
 | Full-scale run, session 1 | 2.015B, batch 128 | 198/1,000 steps, loss 2.30, train peak 3.262 GB, eval peak 8.204 GB |
+| Smallbite compression | 2.015B session-1 checkpoint | **653.59 MB, 2.595 bits/weight, 6.17× smaller** than bf16; val ppl 9.44 → 9.55 compressed → **9.26** after scale fine-tune, reloaded artifact verified at 9.26 |
 
 Generation is still degenerate at these step counts (loss ~2.2–2.3 repeats
 common words under greedy decoding — normal for any undertrained model).
@@ -77,14 +78,24 @@ measured numbers at every stage.
 
 ## Current status
 
-- **Full-scale 2B run:** 1,000-step milestone via checkpoint-resume across
-  Kaggle sessions (198/1,000 done), target loss < 1.5 with surviving,
-  testable weights.
-- **Smallbite compression:** LittleBit-style compression (low-rank + binary
-  residual) of the trained 2B for download/testing — estimated 653.5 MB,
-  2.594 bits/weight, 6.17× smaller than bf16.
-- **150M iteration model:** same method at small scale on TinyStories +
-  Simple Wikipedia, for fast method improvement and readable generation.
+- **Full-scale 2B run:** stopped at the session-1 checkpoint (198/1,000
+  steps, loss 2.30) on 2026-12-19. Checkpoint-resume across Kaggle
+  sessions was proven exact before launch, and the checkpoint survives;
+  the run was dropped in favour of faster iteration at 150M scale rather
+  than spending weeks of free-tier quota reaching readable generation
+  at 2B.
+- **Smallbite compression:** done and measured. LittleBit-style
+  compression (low-rank + binary residual) of the session-1 2B checkpoint
+  produced a 653.59 MB artifact at 2.595 bits/weight (6.17× smaller than
+  bf16). Val perplexity went 9.44 before compression → 9.55 compressed →
+  9.26 after scale fine-tune, and the reloaded artifact re-measured at
+  9.26. Generation from these early weights is still degenerate; this
+  stage proves the train → compress → reload → generate pipeline and the
+  size, not the talking.
+- **150M iteration model:** the current focus. Same layer-to-layer method
+  at 170M scale on TinyStories + Simple Wikipedia, for fast method
+  improvement, readable generation, and a small compressed artifact that
+  is easy to download and test.
 
 ## Credit
 
