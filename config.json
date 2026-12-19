@@ -1,0 +1,19 @@
+{
+  "architecture": "TinyGPT (char-level transformer, custom)",
+  "n_params": 170456064,
+  "config": {
+    "d_model": 768,
+    "n_layer": 24,
+    "n_head": 12,
+    "block": 256,
+    "batch": 128,
+    "warmup_steps": 100,
+    "generation_every_steps": 500
+  },
+  "vocab_size": 97,
+  "vocab": "\t\n !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~",
+  "global_step": 877,
+  "total_steps_planned": 3000,
+  "weights_format": "per-layer bf16 .bin files in weights/ (block_0..23.bin, tok_emb.bin, pos_emb.bin, ln_f.bin, lm_head.bin) + weights/manifest.json with per-file sha256",
+  "training_method": "layer-to-layer activation training (see README)"
+}

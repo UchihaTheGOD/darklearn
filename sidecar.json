@@ -1,0 +1,123 @@
+{
+  "vocab": "\t\n !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~",
+  "config": {
+    "d_model": 768,
+    "n_layer": 24,
+    "n_head": 12,
+    "block": 256,
+    "batch": 128
+  },
+  "params": 170456064,
+  "source_kernel": "uchihamadarum/method-150m",
+  "source_version": "v1",
+  "source_global_step": 877,
+  "source_total_steps": 3000,
+  "source_weight_bytes": 340940095,
+  "data_sources": [
+    {
+      "name": "TinyStories",
+      "source": "roneneldan/TinyStories train",
+      "url": "https://huggingface.co/datasets/roneneldan/TinyStories/resolve/main/TinyStories-train.txt",
+      "licence": "CDLA-Sharing-1.0",
+      "downloaded_bytes": 75497472,
+      "chars_used": 64000000,
+      "sha256": "2e14d1396993c9ab79540d67122f864ec7aead91c64a55ffc98db1e8c36405ab"
+    },
+    {
+      "name": "Simple Wikipedia",
+      "source": "wikimedia/wikipedia 20231101.simple",
+      "url": "https://huggingface.co/datasets/wikimedia/wikipedia",
+      "licence": "CC BY-SA (Wikimedia contributors)",
+      "downloaded_bytes": 156885218,
+      "chars_used": 64000000,
+      "articles": 31461,
+      "shards": [
+        {
+          "path": "20231101.simple/train-00000-of-00001.parquet",
+          "bytes": 156885218
+        }
+      ],
+      "sha256": "4bc953df601f50db2ecf20908ff2232132f19815d7e00fa532ec2a8410321040"
+    }
+  ],
+  "data_sha256": "01e5d32c3da61bda6ff7b7fce969ac8d1d83061611288f211fc3c48a16e12495",
+  "compression": {
+    "method": "low-rank SVD (bf16 factors) + grouped 1-bit residual",
+    "rank_rule": "min(m,n)//16 (=48 at d=768)",
+    "group_size": 64,
+    "compressed": "all 24 blocks x attn_qkv/attn_out/mlp_fc1/mlp_fc2 weights",
+    "plain_bf16": "tok_emb, pos_emb, lm_head, LayerNorms, biases",
+    "matrices": 96,
+    "compressed_matrix_params": 169869312,
+    "compressed_matrix_bytes": 54853632,
+    "compressed_matrix_bits_per_weight": 2.5833,
+    "plain_params": 586752,
+    "plain_bf16_bytes": 1173504,
+    "estimated_artifact_bytes": 56027136,
+    "mean_relative_frobenius_error": 0.520133,
+    "max_relative_frobenius_error": 0.543262,
+    "seconds": 8.0,
+    "peak_gb": 0.743
+  },
+  "scale_finetune": {
+    "scale_params": 2654208,
+    "requested_steps": 200,
+    "effective_batch": 16,
+    "lr": 0.003,
+    "steps_done": 200,
+    "attempts": [
+      {
+        "steps_done": 200,
+        "seconds": 1390.0,
+        "loss_first": 1.3555,
+        "loss_tail20": 1.1243,
+        "peak_gb": 1.194,
+        "micro_batch": 4,
+        "accumulation": 4,
+        "status": "complete"
+      }
+    ],
+    "seconds": 1390.0,
+    "loss_first": 1.3555,
+    "loss_tail20": 1.1243,
+    "peak_gb": 1.194,
+    "micro_batch": 4,
+    "accumulation": 4,
+    "status": "complete"
+  },
+  "stages": [
+    {
+      "stage": "before_compression_bf16",
+      "val_loss": 1.1201,
+      "val_ppl": 3.07,
+      "size_mb": 340.94,
+      "bits_per_weight": 16.0013
+    },
+    {
+      "stage": "after_compression",
+      "val_loss": 1.5132,
+      "val_ppl": 4.54,
+      "size_mb": 56.03,
+      "bits_per_weight": 2.6295
+    },
+    {
+      "stage": "after_scale_finetune",
+      "val_loss": 1.1937,
+      "val_ppl": 3.3,
+      "size_mb": 56.03,
+      "bits_per_weight": 2.6295
+    },
+    {
+      "stage": "final_reloaded_artifact",
+      "val_loss": 1.1937,
+      "val_ppl": 3.3,
+      "size_mb": 56.1,
+      "bits_per_weight": 2.6328
+    }
+  ],
+  "note": "Char-level TinyStories + Simple Wikipedia; context 256; simple starters, not chat.",
+  "format": "smallbite-v1",
+  "artifact_file": "model.smallbite",
+  "artifact_bytes": 56097054,
+  "artifact_sha256": "b4f9d0a81584f000e5f7316ee8b8dd7f51a27df5d3404a8174f01b6984abb6cd"
+}

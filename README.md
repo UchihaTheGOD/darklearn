@@ -48,6 +48,9 @@ train cleanly.
 | Full-scale run, session 1 | 2.015B, batch 128 | 198/1,000 steps, loss 2.30, train peak 3.262 GB, eval peak 8.204 GB |
 | Smallbite compression | 2.015B session-1 checkpoint | **653.59 MB, 2.595 bits/weight, 6.17× smaller** than bf16; val ppl 9.44 → 9.55 compressed → **9.26** after scale fine-tune, reloaded artifact verified at 9.26 |
 | 150M iteration model | 170M, TinyStories + Simple Wikipedia, 877 steps | Loss **4.64 → 1.04**, val ppl **3.07**, train peak **2.294 GB**; generation readable (below) |
+| Smallbite compression, 150M | 170M step-877 checkpoint | **56.1 MB, 2.63 bits/weight, 6.08× smaller** than bf16; val ppl 3.07 → 4.54 compressed → **3.30** after scale fine-tune, reloaded artifact verified at 3.30 |
+| **Controlled comparison (parity proof)** | 472.8M, 1,000 steps, identical init + batches | Normal fp32: val ppl 7.23, peak **9.964 GB**, 1.819 s/step. This method: val ppl 7.25, peak **2.321 GB**, 15.513 s/step. **Δ tail-100 loss 0.004, Δ val loss 0.003** (pre-registered parity threshold 0.05 — passed). **4.29× less memory, 8.53× slower** |
+| PC test (outside Kaggle) | 150M smallbite artifact, GTX 1660 SUPER 6 GB | SHA-256 of artifact matched the Kaggle/Hugging Face copy exactly; loaded CUDA fp16 and generated readable stories on a home PC (2026-12-19) |
 
 At 2B step counts so far (loss ~2.2–2.3) generation is still degenerate —
 common words repeat under greedy decoding, normal for any undertrained
@@ -109,12 +112,21 @@ measured numbers at every stage.
   size, not the talking.
 - **150M iteration model:** done. Same layer-to-layer method at 170M
   scale on TinyStories + Simple Wikipedia: 877 steps, loss 1.04, val
-  ppl 3.07, readable story generation, weights saved as proof. A
-  smallbite-compressed artifact (~56 MB estimated) is being finalized.
-- **Controlled comparison proof:** next. Normal training vs this method
-  head-to-head at ~500M — identical initial weights, data, batch order
-  and step count — to measure learning parity, memory ratio and honest
-  speed cost for publication.
+  ppl 3.07, readable story generation, weights saved as proof.
+  Smallbite-compressed artifact done: 56.1 MB, val ppl 3.30 reloaded,
+  and verified running on a home PC (GTX 1660 SUPER) with matching
+  SHA-256. Model + weights: https://huggingface.co/Uchiha80971/darklearn-150m
+  Talk to it with `talk_smallbite.py` in this repo.
+- **Controlled comparison proof:** done (2026-12-19). Normal training
+  vs this method head-to-head at 472.8M — identical initial weights
+  (SHA-256 verified equal), identical batches, 1,000 steps. Learning
+  parity passed the pre-registered gate (Δ loss 0.004 vs 0.05
+  threshold) at 4.29× less GPU memory and 8.53× slower per step.
+  Generation was degenerate in both arms equally at this step count.
+- **Sliding-window prefetch (speed version):** designed (2–3 resident
+  layers, next layer loads while current computes); first test run
+  crashed on a loader bug before producing numbers — fix pending, no
+  speedup claimed yet.
 
 ## Credit
 
