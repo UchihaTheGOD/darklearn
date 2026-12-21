@@ -4,6 +4,12 @@
 
 Method designed and developed by **Gaurav Singh Bisht**.
 
+📄 **Paper / full findings: [PAPER.md](PAPER.md)** — measured results,
+controlled 472.8M parity comparison (4.29× less memory, 8.53× slower),
+sliding-window prefetch results including its failed exactness gate,
+honest failures, and prior-work citations (Microsoft L2L, 2020).
+Also on Hugging Face: https://huggingface.co/Uchiha80971/darklearn-150m
+
 Normal training of a 2B-parameter model needs roughly 32 GB of GPU memory
 (weights + gradients + Adam states) and cannot even start on a 16 GB card.
 This method trains the same model with full backpropagation in about
@@ -123,10 +129,17 @@ measured numbers at every stage.
   parity passed the pre-registered gate (Δ loss 0.004 vs 0.05
   threshold) at 4.29× less GPU memory and 8.53× slower per step.
   Generation was degenerate in both arms equally at this step count.
-- **Sliding-window prefetch (speed version):** designed (2–3 resident
-  layers, next layer loads while current computes); first test run
-  crashed on a loader bug before producing numbers — fix pending, no
-  speedup claimed yet.
+- **Sliding-window prefetch (speed version):** measured 2026-12-20
+  (2–3 resident layers, next layer loads while current computes).
+  Wait-for-load fell 1.058 s → 0.067 s at identical 0.631 GB peak;
+  total speedup 1.024×/1.029×. Its exactness gate **failed** (max loss
+  difference 0.014118 vs 1e-4 threshold), so window exactness is not
+  claimed; a deterministic-kernels rerun is pending. See PAPER.md §3.8.
+- **New ~2B general model (ongoing):** author's own architecture,
+  method and datasets; session 2 finished at step 562/3,000
+  (loss tail-20 4.9133, val ppl 167.79, train peak 7.152 GB),
+  generation still degenerate this early; session 3 waiting on weekly
+  free-GPU quota. No quality claim yet. See PAPER.md §3.9.
 
 ## Credit
 
